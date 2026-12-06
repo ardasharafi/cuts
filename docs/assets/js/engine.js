@@ -7,7 +7,7 @@
 
 const FORMAT = 'cuts-vault';
 const LEDGER = 'cuts-ledger.json';
-const COLLS = ['rows', 'settings'];
+const COLLS = ['rows', 'settings', 'months'];
 const te = new TextEncoder();
 const td = new TextDecoder();
 const CORRUPT = 'The ledger is damaged or not a Cuts ledger.';

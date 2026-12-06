@@ -1,6 +1,6 @@
-// Writes tools/sample/HaloNine_HaloNine_202607_2026-07_100231.pdf: a made-up invoice with
-// the same labels in the same places as the invoices Cuts reads. Every name and number in it
-// is invented, so the tests need nobody's real invoice.
+// Writes made-up invoices to tools/sample/: the same labels in the same places as the invoices
+// Cuts reads. Every name and number in them is invented, so the tests need nobody's real
+// invoice. The first is the July invoice of HaloNine; the others are for August.
 import { writeFile, mkdir } from 'node:fs/promises';
 
 const B = true;   // bold
@@ -57,26 +57,48 @@ const page2 = [
 const pdfString = (s) => '(' + s.replace(/[\\()]/g, '\\$&').replace(/€/g, '\\200') + ')';
 const stream = (items) => items.map(([x, y, size, bold, text]) => 'BT /F' + (bold ? 2 : 1) + ' ' + size + ' Tf 1 0 0 1 ' + x + ' ' + y + ' Tm ' + pdfString(text) + ' Tj ET').join('\n');
 
-const objects = [
-  '<< /Type /Catalog /Pages 2 0 R >>',
-  '<< /Type /Pages /Kids [5 0 R 7 0 R] /Count 2 >>',
-  '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
-  '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>',
-];
-for (const items of [page1, page2]) {
-  const body = stream(items);
-  const pageNo = objects.length + 1;
-  objects.push('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ' + (pageNo + 1) + ' 0 R >>');
-  objects.push('<< /Length ' + body.length + ' >>\nstream\n' + body + '\nendstream');
+// The template above is the July invoice of HaloNine. Another invoice swaps its values.
+function money(cents) {
+  return (cents / 100).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ',') + ' €';
 }
-let pdf = '%PDF-1.4\n';
-const offsets = [];
-objects.forEach((o, i) => { offsets.push(pdf.length); pdf += (i + 1) + ' 0 obj\n' + o + '\nendobj\n'; });
-const xref = pdf.length;
-pdf += 'xref\n0 ' + (objects.length + 1) + '\n0000000000 65535 f \n' + offsets.map((o) => String(o).padStart(10, '0') + ' 00000 n \n').join('');
-pdf += 'trailer\n<< /Size ' + (objects.length + 1) + ' /Root 1 0 R /Info << /Title (Sample invoice with invented data) >> >>\nstartxref\n' + xref + '\n%%EOF\n';
+function invoicePages(o) {
+  const swap = new Map([
+    ['HaloNine_HaloNine_202607', o.billed], ['2026-07', o.period], ['100231', o.invoiceNo], ['40112', o.customerId],
+    ['822.19 €', money(o.total)], ['246.66 €', money(Math.round(o.total * 0.3))], ['575.53 €', money(o.total - Math.round(o.total * 0.3))],
+  ]);
+  return [page1, page2].map((items) => items.map(([x, y, size, bold, text]) => [x, y, size, bold, swap.has(text) ? swap.get(text) : text]));
+}
+function pdfOf(pages) {
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [5 0 R 7 0 R] /Count 2 >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>',
+  ];
+  for (const items of pages) {
+    const body = stream(items);
+    const pageNo = objects.length + 1;
+    objects.push('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ' + (pageNo + 1) + ' 0 R >>');
+    objects.push('<< /Length ' + body.length + ' >>\nstream\n' + body + '\nendstream');
+  }
+  let pdf = '%PDF-1.4\n';
+  const offsets = [];
+  objects.forEach((o, i) => { offsets.push(pdf.length); pdf += (i + 1) + ' 0 obj\n' + o + '\nendobj\n'; });
+  const xref = pdf.length;
+  pdf += 'xref\n0 ' + (objects.length + 1) + '\n0000000000 65535 f \n' + offsets.map((o) => String(o).padStart(10, '0') + ' 00000 n \n').join('');
+  pdf += 'trailer\n<< /Size ' + (objects.length + 1) + ' /Root 1 0 R /Info << /Title (Sample invoice with invented data) >> >>\nstartxref\n' + xref + '\n%%EOF\n';
+  return pdf;
+}
 
+const invoices = [
+  { file: 'HaloNine_HaloNine_202607_2026-07_100231.pdf', billed: 'HaloNine_HaloNine_202607', period: '2026-07', invoiceNo: '100231', customerId: '40112', total: 82219 },
+  { file: 'HaloNine_HaloNine_202608_2026-08_100512.pdf', billed: 'HaloNine_HaloNine_202608', period: '2026-08', invoiceNo: '100512', customerId: '40112', total: 64050 },
+  { file: 'Teal_Teal_202608_2026-08_100513.pdf', billed: 'Teal_Teal_202608', period: '2026-08', invoiceNo: '100513', customerId: '40117', total: 192040 },
+];
 const dir = new URL('./sample/', import.meta.url).pathname;
 await mkdir(dir, { recursive: true });
-await writeFile(dir + 'HaloNine_HaloNine_202607_2026-07_100231.pdf', pdf, 'latin1');
-console.log('sample invoice written:', pdf.length, 'bytes');
+for (const o of invoices) {
+  const pdf = pdfOf(invoicePages(o));
+  await writeFile(dir + o.file, pdf, 'latin1');
+  console.log('sample invoice written:', o.file, pdf.length, 'bytes');
+}

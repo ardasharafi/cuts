@@ -2,7 +2,7 @@
 // and an iPhone, merges, deletions, password change, recovery, wrong keys.
 import assert from 'node:assert/strict';
 import { fakeGitHub, memoryStorage as memory } from './fake-github.mjs';
-import { createEngine, parseSyncKey, parsePhoneLink } from '../docs/assets/js/engine.js';
+import { createEngine, parseSyncKey, parsePhoneLink, mergeInto } from '../docs/assets/js/engine.js';
 
 const gh = fakeGitHub();
 const TOKEN = 'github_pat_' + 'A1b2C3d4E5'.repeat(8);
@@ -136,6 +136,17 @@ await P.e.call('POST', '/api/mutate', { ops: [put('r3', { name: 'Teal', total: 2
 await P.e.call('POST', '/api/sync/now');
 await A.e.call('POST', '/api/sync/now');
 eq((await rowsOf(A.e)).r3.pct, '17');
+// a month marked as paid on the phone reaches the computer like any record
+await P.e.call('POST', '/api/mutate', { ops: [{ op: 'put', c: 'months', id: '2026-07', b: { paid: true, paidOn: '2026-12-06', amounts: { EUR: 48806 } } }] });
+await P.e.call('POST', '/api/sync/now');
+await A.e.call('POST', '/api/sync/now');
+eq((await A.e.call('GET', '/api/data')).colls.months.map((m) => [m.id, m.b]), [['2026-07', { paid: true, paidOn: '2026-12-06', amounts: { EUR: 48806 } }]]);
+await rejects(A.e.call('POST', '/api/mutate', { ops: [{ op: 'put', c: 'payments', id: 'x', b: {} }] }), /unknown collection/);
+// a version that does not know a kind of record still keeps it when it merges
+const olderCopy = { schema: 1, colls: { rows: {}, settings: {} } };
+const newerCopy = { schema: 1, colls: { rows: {}, settings: {}, later: { x: { id: 'x', u: 6, b: { kept: true } } } } };
+eq(mergeInto(olderCopy, newerCopy).changed, true);
+eq(olderCopy.colls.later.x.b, { kept: true });
 // the pasted-link way
 const P2 = mk('iphone');
 st = await P2.e.call('POST', '/api/pairlink', { link });

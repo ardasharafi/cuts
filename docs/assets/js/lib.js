@@ -2,7 +2,7 @@
    No DOM access in this file, so it can be tested on its own. */
 
 export const APP_NAME = 'Cuts';
-export const APP_VERSION = '1.0.2';
+export const APP_VERSION = '1.1.0';
 
 /* ---------------------------------------------------------------- text */
 
@@ -228,6 +228,26 @@ export function formatJalali(date) {
   return j.jd + ' ' + JALALI_MONTHS[j.jm - 1] + ' ' + j.jy;
 }
 
+/* A day written "2026-12-06" (what a date field gives). */
+export function todayISO(date = new Date()) {
+  return date.getFullYear() + '-' + String(date.getMonth() + 1).padStart(2, '0') + '-' + String(date.getDate()).padStart(2, '0');
+}
+
+export function parseISODate(value) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value || '').trim());
+  if (!m) return null;
+  const date = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  if (date.getFullYear() !== Number(m[1]) || date.getMonth() !== Number(m[2]) - 1 || date.getDate() !== Number(m[3])) return null;
+  if (date.getFullYear() < 1990 || date.getFullYear() > 2200) return null;
+  return date;
+}
+
+/* "2026-12-06" → "Dec 6, 2026 (15 Azar 1405)" */
+export function formatDay(value) {
+  const date = parseISODate(value);
+  return date ? formatDate(date) + ' (' + formatJalali(date) + ')' : '';
+}
+
 /* "10 Aban – 9 Azar 1405" for the days from one Gregorian date to another. */
 export function jalaliRange(fromY, fromM, fromD, toY, toM, toD) {
   const a = toJalali(fromY, fromM, fromD);
@@ -284,6 +304,117 @@ export function periodSpan(periods, fallback) {
     first,
     last,
   };
+}
+
+/* ---------------------------------------------------------------- months */
+
+/* Rows without a month (possible only in lists made before months were kept apart). */
+export const NO_MONTH = 'none';
+
+export function monthOf(row) {
+  return parsePeriod(row && row.period) || NO_MONTH;
+}
+
+/* "2026-08" → "August 2026 (08/2026)" */
+export function monthLabel(key) {
+  return key === NO_MONTH ? 'No month' : periodLabel(key);
+}
+
+/* "2026-08" → "August 2026" */
+export function monthName(key) {
+  const p = parsePeriod(key);
+  return p ? MONTHS[Number(p.slice(5)) - 1] + ' ' + p.slice(0, 4) : 'No month';
+}
+
+/* "2026-08" → "Aug" */
+export function monthShort(key) {
+  const p = parsePeriod(key);
+  return p ? MONTHS_SHORT[Number(p.slice(5)) - 1] : '';
+}
+
+/* "2026-08" → "10 Mordad – 9 Shahrivar 1405" */
+export function monthJalali(key) {
+  const p = parsePeriod(key);
+  if (!p) return '';
+  const y = Number(p.slice(0, 4));
+  const m = Number(p.slice(5));
+  return jalaliRange(y, m, 1, y, m, daysInMonth(y, m));
+}
+
+/* The amounts of a month as they were when it was paid: { EUR: 24518 }. */
+function paidAmountsOf(record) {
+  const out = {};
+  const a = record && record.amounts;
+  if (a && typeof a === 'object') Object.keys(a).forEach((c) => { if (Number.isFinite(a[c])) out[c] = Math.round(a[c]); });
+  return out;
+}
+
+/* The computed rows grouped by month, newest first (rows without a month last).
+   records: the saved state of each month, { '2026-07': { paid, paidOn, amounts } }. */
+export function monthsOverview(rows, records) {
+  const map = new Map();
+  rows.forEach((r) => {
+    const key = monthOf(r);
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(r);
+  });
+  const keys = [...map.keys()].sort((a, b) => (a === NO_MONTH ? 1 : b === NO_MONTH ? -1 : b.localeCompare(a)));
+  return keys.map((key) => {
+    const list = map.get(key);
+    const totals = totalsByCurrency(list);
+    const record = (records && records[key]) || null;
+    const paid = key !== NO_MONTH && !!(record && record.paid === true);
+    const paidAmounts = paid ? paidAmountsOf(record) : null;
+    let changed = false;
+    if (paid && Object.keys(paidAmounts).length) {
+      const now = {};
+      totals.forEach((t) => { now[t.cur] = t.amount; });
+      changed = [...new Set([...Object.keys(now), ...Object.keys(paidAmounts)])].some((c) => (now[c] || 0) !== (paidAmounts[c] || 0));
+    }
+    return {
+      key,
+      label: monthLabel(key),
+      name: monthName(key),
+      rows: list,
+      totals,
+      count: list.length,
+      missing: list.filter((r) => r.amount == null).length,
+      paid,
+      paidOn: paid && parseISODate(record.paidOn) ? record.paidOn : '',
+      paidAmounts,
+      changed,
+    };
+  });
+}
+
+function nameKey(name) {
+  return String(name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+/* The shares an artist had in an earlier month, for the rows of this month that have none.
+   earlier: [{ key, rows }], newest first. The most recent share of each artist is used; an
+   artist with two different shares in that month is left alone. Returns [{ id, pct, from }]. */
+export function earlierShares(rows, earlier) {
+  const found = new Map();
+  (earlier || []).forEach((month) => {
+    const here = new Map();
+    month.rows.forEach((r) => {
+      const milli = parsePercent(r.pct);
+      if (typeof milli !== 'number') return;
+      const key = nameKey(r.name);
+      const pct = plainPercent(milli);
+      if (!here.has(key)) here.set(key, pct);
+      else if (here.get(key) !== pct) here.set(key, null);
+    });
+    here.forEach((pct, key) => { if (!found.has(key)) found.set(key, pct === null ? null : { pct, from: month.key }); });
+  });
+  const out = [];
+  rows.forEach((r) => {
+    if (parsePercent(r.pct) !== undefined) return;
+    const hit = found.get(nameKey(r.name));
+    if (hit) out.push({ id: r.id, pct: hit.pct, from: hit.from });
+  });
+  return out;
 }
 
 /* ---------------------------------------------------------------- names */
@@ -405,12 +536,23 @@ function sortForStatement(rows) {
     String(a.period || '').localeCompare(String(b.period || '')) || String(a.invoiceNo || '').localeCompare(String(b.invoiceNo || '')));
 }
 
+function paidLine(paid, totals) {
+  if (!paid || !paid.on) return '';
+  let what = 'Paid';
+  if (paid.amounts) {
+    const list = totals.map((t) => t.cur).concat(Object.keys(paid.amounts).filter((c) => !totals.some((t) => t.cur === c)));
+    what = 'Paid ' + list.map((c) => formatMoney(paid.amounts[c] || 0, c)).join(' and ');
+  }
+  return '<div class="st-status paid"><span class="st-check">✓</span>' + esc(what + ' on ' + formatDay(paid.on)) + '</div>';
+}
+
 /* The A4 sheet. The same HTML draws the preview in the app and the PDF.
-   model: { business, manager, issued: Date, rows: computed rows } */
+   model: { business, manager, issued: Date, rows: computed rows, month: "2026-08",
+            paid: { on: "2026-12-06", amounts: what was paid, only when it differs } } */
 export function statementHTML(model) {
   const rows = sortForStatement(model.rows);
   const totals = totalsByCurrency(rows);
-  const span = periodSpan(rows.map((r) => r.period), currentPeriod(model.issued));
+  const span = periodSpan(rows.map((r) => r.period).concat(model.month ? [model.month] : []), currentPeriod(model.issued));
   const manager = (model.manager || '').trim() || 'Manager';
   const business = (model.business || '').trim() || APP_NAME;
   const withInvoice = rows.some((r) => r.invoiceNo);
@@ -471,7 +613,8 @@ export function statementHTML(model) {
     const main = totals[0];
     const others = totals.slice(1).map((t) => '<div class="st-total-cur">' + formatMoney(t.amount, t.cur) + '</div>').join('');
     summary = '<section class="st-summary"><div class="st-lines"></div><div class="st-total"><div class="st-total-label">Total</div>' +
-      '<div class="st-total-values"><div class="st-total-toman">' + formatMoney(main.amount, main.cur) + '</div>' + others + '</div></div></section>';
+      '<div class="st-total-values"><div class="st-total-toman">' + formatMoney(main.amount, main.cur) + '</div>' + others + '</div></div>' +
+      paidLine(model.paid, totals) + '</section>';
   } else {
     summary = '<p class="st-empty">Add an invoice to see the amounts here.</p>';
   }
@@ -486,7 +629,108 @@ export function statementHTML(model) {
 
 /* The name of the PDF: "Manager Morrow - July 2026" */
 export function statementFileName(model) {
-  const span = periodSpan(model.rows.map((r) => r.period), currentPeriod(model.issued));
+  const span = periodSpan(model.rows.map((r) => r.period).concat(model.month ? [model.month] : []), currentPeriod(model.issued));
   const manager = (model.manager || '').trim();
   return safeFileName((manager ? 'Manager ' + manager : 'Manager statement') + ' - ' + span.plain.replace(/–/g, 'to'));
+}
+
+/* ---------------------------------------------------------------- the summary of all months */
+
+/* One sheet with every month: what each month came to, what is paid and what is still to pay.
+   model: { business, manager, issued: Date, months: monthsOverview() } */
+export function summaryHTML(model) {
+  const months = model.months.filter((m) => m.key !== NO_MONTH).slice().sort((a, b) => a.key.localeCompare(b.key));
+  const manager = (model.manager || '').trim() || 'Manager';
+  const business = (model.business || '').trim() || APP_NAME;
+  const span = periodSpan(months.map((m) => m.key), currentPeriod(model.issued));
+  const dash = '—';
+
+  // the totals of each currency, in the order the currencies first appear
+  const curs = new Map();
+  months.forEach((m) => m.totals.forEach((t) => {
+    if (!curs.has(t.cur)) curs.set(t.cur, { cur: t.cur, earnings: 0, amount: 0, paid: 0, artists: 0, months: 0 });
+    const c = curs.get(t.cur);
+    c.earnings += t.earnings;
+    c.amount += t.amount;
+    c.artists += t.count;
+    c.months += 1;
+    if (m.paid) c.paid += t.amount;
+  }));
+  const totals = [...curs.values()];
+  totals.forEach((c) => { c.open = c.amount - c.paid; });
+
+  const head =
+    '<header class="st-head"><div class="st-brand">' + logoMark(26, 'flat') + '<span class="st-brand-name">' + esc(business) + '</span></div>' +
+    '<div class="st-doc"><div class="st-doc-type">Manager summary</div><div class="st-doc-date">Issued ' + esc(formatDate(model.issued)) + '</div></div></header>';
+  const intro =
+    '<div class="st-intro"><div><div class="st-label">Summary for</div><h1 class="st-name">' + esc(manager) + '</h1></div>' +
+    '<div class="st-period"><div class="st-label">Period</div><div class="st-period-g">' + esc(span.label) + '</div><div class="st-period-j">' + esc(span.jalali) + '</div></div></div>';
+
+  const kpi = (label, value) => '<div class="st-kpi"><div class="st-kpi-label">' + esc(label) + '</div><div class="st-kpi-value">' + value + '</div></div>';
+  const kpis = totals.map((c) =>
+    '<div class="st-kpis st-cur" style="grid-template-columns: repeat(4, minmax(0, 1fr));">' +
+    kpi('Total earnings', formatMoney(c.earnings, c.cur)) + kpi('Your share', formatMoney(c.amount, c.cur)) +
+    kpi('Paid', formatMoney(c.paid, c.cur)) + kpi('Still to pay', formatMoney(c.open, c.cur)) + '</div>').join('');
+
+  let shareBar = '';
+  if (totals.length === 1 && totals[0].amount > 0) {
+    const c = totals[0];
+    const paid = formatRatio(c.paid, c.amount);
+    const open = formatRatio(Math.max(c.open, 0), c.amount);
+    shareBar =
+      '<div class="st-share"><div class="st-share-bar" role="img" aria-label="Paid ' + paid + ', Still to pay ' + open + '">' +
+      '<span class="st-share-part" style="flex-grow: ' + Math.max(c.paid, 0) + '; background: #6b46c1;"></span>' +
+      '<span class="st-share-part" style="flex-grow: ' + Math.max(c.open, 0) + '; background: #d89a00;"></span></div>' +
+      '<div class="st-share-legend"><span class="st-key"><i style="background: #6b46c1;"></i>Paid <b>' + paid + '</b></span>' +
+      '<span class="st-key"><i style="background: #d89a00;"></i>Still to pay <b>' + open + '</b></span></div></div>';
+  }
+
+  const lead = months.length
+    ? 'Each month is the total of that month’s statement: your share of each artist’s total earnings, added up.' + (totals.length > 1 ? ' The amounts are listed in the currency of each invoice.' : '')
+    : 'There are no months on this summary yet.';
+
+  const sections = totals.map((c) => {
+    const list = months.filter((m) => m.totals.some((t) => t.cur === c.cur));
+    const body = list.map((m) => {
+      const t = m.totals.find((x) => x.cur === c.cur);
+      const status = m.paid ? 'Paid' + (m.paidOn ? ' on ' + formatDate(parseISODate(m.paidOn)) : '') : 'Not paid';
+      return '<tr><td>' + esc(m.label) + '</td><td class="num">' + t.count + '</td><td class="num">' + formatMoney(t.earnings, c.cur) + '</td>' +
+        '<td class="num">' + formatMoney(t.amount, c.cur) + '</td><td class="num' + (m.paid ? '' : ' muted') + '">' + esc(status) + '</td></tr>';
+    }).join('');
+    const title = totals.length > 1 ? currencyInfo(c.cur).name : 'Months';
+    return '<section class="st-section"><h2>' + esc(title) + '<span class="st-h2-sub">' + plural(list.length, 'month') + '</span></h2>' +
+      '<table class="st-table"><thead><tr><th>Month</th><th class="num">Artists</th><th class="num">Total earnings</th><th class="num">Your share</th><th class="num">Status</th></tr></thead>' +
+      '<tbody>' + body + '</tbody>' +
+      '<tfoot><tr><td>Total</td><td class="num">' + c.artists + '</td><td class="num">' + formatMoney(c.earnings, c.cur) + '</td><td class="num">' + formatMoney(c.amount, c.cur) + '</td><td></td></tr></tfoot></table></section>';
+  }).join('');
+
+  let summary = '';
+  if (totals.length) {
+    const main = totals[0];
+    const lines = totals.length === 1
+      ? '<div class="st-lines"><div class="st-line"><span>Your share</span><span>' + formatMoney(main.amount, main.cur) + '</span></div>' +
+        '<div class="st-line"><span>Paid</span><span>' + formatMoney(-main.paid, main.cur) + '</span></div></div>'
+      : '<div class="st-lines"></div>';
+    const others = totals.slice(1).map((c) => '<div class="st-total-cur">' + formatMoney(c.open, c.cur) + '</div>').join('');
+    const allPaid = totals.every((c) => c.open === 0);
+    summary = '<section class="st-summary">' + lines + '<div class="st-total"><div class="st-total-label">Still to pay</div>' +
+      '<div class="st-total-values"><div class="st-total-toman">' + formatMoney(main.open, main.cur) + '</div>' + others + '</div></div>' +
+      (allPaid && months.length && months.every((m) => m.paid) ? '<div class="st-status paid"><span class="st-check">✓</span>Every month is paid</div>' : '') + '</section>';
+  } else {
+    summary = '<p class="st-empty">Add an invoice to see the amounts here.</p>';
+  }
+
+  const missing = months.reduce((n, m) => n + m.missing, 0);
+  const footLeft = totals.length ? 'Amounts in ' + totals.map((c) => currencyInfo(c.cur).plural).join(' and ') : '';
+  const footRight = missing ? plural(missing, 'artist') + ' without a share ' + (missing === 1 ? 'is' : 'are') + ' not counted' : '';
+  const foot = '<footer class="st-foot"><span>' + esc(footLeft) + '</span><span>' + esc(footRight) + '</span></footer>';
+  return '<article class="st-sheet">' + head + intro + kpis + shareBar + '<p class="st-lead">' + esc(lead) + '</p>' + sections + summary + foot + '</article>';
+}
+
+/* "Manager Morrow - Summary Jul to Sep 2026" */
+export function summaryFileName(model) {
+  const months = model.months.filter((m) => m.key !== NO_MONTH).map((m) => m.key);
+  const span = periodSpan(months, currentPeriod(model.issued));
+  const manager = (model.manager || '').trim();
+  return safeFileName((manager ? 'Manager ' + manager : 'Manager') + ' - Summary ' + span.plain.replace(/–/g, 'to'));
 }

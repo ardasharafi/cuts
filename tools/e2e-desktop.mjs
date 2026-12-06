@@ -1,6 +1,6 @@
 // The Windows app end to end (run here with the helper built for this machine):
-// first run, recovery code, GitHub, invoices, shares, PDFs, the iPhone QR code,
-// lock, restart, and the helper's own defences.
+// first run, recovery code, GitHub, invoices, shares, PDFs, the iPhone QR code, a second
+// month and its payment, the summary, lock, restart, and the helper's own defences.
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { spawn, execFileSync } from 'node:child_process';
@@ -16,7 +16,11 @@ for (const d of ['/shots', '/out']) mkdirSync(SP + d, { recursive: true });
 const BIN = SP + '/out/cuts-linux';   // the helper built for this machine: go build -o <scratch>/out/cuts-linux .
 const DATA = SP + '/run-desktop';
 const PDFS = DATA + '/pdfs';
-const INVOICE = new URL('./sample/HaloNine_HaloNine_202607_2026-07_100231.pdf', import.meta.url).pathname;   // made up, see make-sample-invoice.mjs
+const sample = (name) => new URL('./sample/' + name, import.meta.url).pathname;   // made up, see make-sample-invoice.mjs
+const INVOICE = sample('HaloNine_HaloNine_202607_2026-07_100231.pdf');
+const AUGUST = [sample('HaloNine_HaloNine_202608_2026-08_100512.pdf'), sample('Teal_Teal_202608_2026-08_100513.pdf')];
+const d0 = new Date();
+const TODAY = d0.getFullYear() + '-' + String(d0.getMonth() + 1).padStart(2, '0') + '-' + String(d0.getDate()).padStart(2, '0');
 const CHROME = process.env.CUTS_BROWSER || chromium.executablePath();
 const BASE = 'http://127.0.0.1:47615';
 rmSync(DATA, { recursive: true, force: true });
@@ -109,7 +113,9 @@ eq(await text('.empty-title'), 'No invoices yet');
 // ---- the invoice, the share
 await page.setInputFiles('#file-input', INVOICE);
 await page.waitForSelector('tbody tr', { timeout: 30000 });
-ok((await text('tbody tr')).includes('HaloNine July 2026 (07/2026), invoice 100231 €822.19'), 'row: ' + await text('tbody tr'));
+ok((await text('tbody tr')).includes('HaloNine Invoice 100231 €822.19'), 'row: ' + await text('tbody tr'));
+eq(await text('.period-btn .g'), 'July 2026 (07/2026)');
+eq(await text('.period-btn .j'), '10 Tir – 9 Mordad 1405');
 ok(await page.evaluate(() => document.activeElement && document.activeElement.dataset.input === 'pct'), 'the share field has the focus');
 await page.keyboard.type('۱۰');           // Persian digits, as a Persian keyboard would send them
 await page.waitForTimeout(250);
@@ -268,6 +274,102 @@ await page.waitForSelector('.modal .mono-box');
 eq(await text('.modal .mono-box'), KEY);
 await page.click('.modal .btn-ghost');
 
+// ---- August: its invoices go to their own month, July stays as it was
+await page.click('.nav [data-page="shares"]');
+await page.setInputFiles('#file-input', AUGUST);
+await waitToast(/Added 2 invoices to August 2026 \(08\/2026\)/);
+eq(await text('.period-btn .g'), 'August 2026 (08/2026)');
+eq(await text('.period-btn .j'), '10 Mordad – 9 Shahrivar 1405');
+eq(await page.locator('tbody tr').count(), 2);
+eq(await text('.page-sub'), '2 artists in August 2026 (08/2026), 2 without a share');
+eq(await text('[data-act="fill-shares"]'), 'Use July’s shares');
+await page.click('[data-act="fill-shares"]');
+await waitToast(/Filled in 2 shares from July 2026/);
+eq(await text('.hero-figure'), '€352.11');     // HaloNine 10% of 640.50 = 64.05, Teal 15% of 1,920.40 = 288.06
+await page.mouse.move(700, 20);
+await page.waitForTimeout(1200);
+await shot('14-august');
+await page.click('.month-nav .month-step:first-child');      // the month before
+eq(await text('.period-btn .g'), 'July 2026 (07/2026)');
+eq(await page.locator('tbody tr').count(), 4);
+eq(await text('.hero-figure'), '€528.58');     // Teal is at 15% since the phone changed it
+await page.click('[data-act="month-menu"]');
+await page.waitForSelector('.month-pop');
+eq(await page.locator('.month-pop [data-month]').count(), 2);
+await shot('15-month-menu');
+await page.keyboard.press('Escape');
+eq(await page.locator('.month-pop').count(), 0);
+
+// ---- Months: what is still to pay; July is paid
+await page.click('.nav [data-page="months"]');
+await page.waitForSelector('.months-tbl');
+eq(await text('.hero-figure'), '€880.69');     // 528.58 + 352.11
+eq(await text('.nav-item.active .nav-count'), '2');
+await page.click('.months-tbl tr[data-month="2026-07"] .status');
+await page.waitForSelector('.modal #m-paid-on');
+eq(await page.inputValue('#m-paid-on'), TODAY);
+await page.waitForTimeout(250);
+await shot('16-mark-paid');
+await page.click('.modal .btn-primary');
+await waitToast(/Marked July 2026 as paid/);
+eq(await text('.hero-figure'), '€352.11');
+eq(await text('.nav-item.active .nav-count'), '1');
+await page.mouse.move(700, 20);
+await page.waitForTimeout(1200);
+await shot('17-months', { fullPage: true });
+
+// ---- a paid month is closed for changes
+await page.click('.months-tbl tr[data-month="2026-07"] td.cell-main');
+await page.waitForSelector('.notice.good');
+ok((await text('.notice.good')).startsWith('Paid on '), 'paid notice: ' + await text('.notice.good'));
+eq(await page.locator('tbody input[data-input="pct"]').count(), 0);
+eq(await page.locator('[data-act="add-manual"]').count(), 0);
+await page.click('.month-nav .month-step:last-child');       // August
+await page.click('[data-act="add-manual"]');
+await page.fill('#m-name', 'Late');
+await page.fill('#m-total', '10');
+await page.fill('#m-period', '2026-07');
+await page.click('.modal .btn-primary');
+await page.waitForSelector('.modal [data-error]:not([hidden])');
+ok(/^July 2026 is paid/.test(await text('.modal [data-error]')), 'no new artist in a paid month: ' + await text('.modal [data-error]'));
+await page.click('.modal .btn-ghost');
+// Make changes: the amount no longer matches the payment until it is paid again
+await page.click('.month-nav .month-step:first-child');      // July
+await page.click('[data-act="unlock-month"]');
+await page.click('.modal .btn-primary');
+const asterJuly = page.locator('tbody tr', { hasText: 'Aster' }).locator('input[data-input="pct"]');
+await asterJuly.fill('4');
+await asterJuly.press('Tab');
+await page.waitForSelector('text=The amount changed after it was paid.');
+eq(await text('.hero-figure'), '€530.59');     // Aster 4% of 200.38 = 8.02 instead of 6.01
+await page.click('[data-act="relock-month"]');
+await page.waitForFunction(() => !document.querySelector('tbody input[data-input="pct"]'));
+await page.click('[data-act="month-repaid"]');
+await page.waitForSelector('.modal #m-paid-on');
+await page.click('.modal .btn-primary');
+await page.waitForSelector('text=The amount changed after it was paid.', { state: 'detached' });
+eq(await page.locator('.notice').count(), 1, 'only the paid notice is left');
+
+// ---- July's statement carries the payment; the summary of every month
+await page.click('.nav [data-page="statement"]');
+await page.waitForSelector('#sheet-scale .st-status.paid');
+await page.click('[data-act="save-pdf"]');
+await waitToast(/Saved Manager Morrow - July 2026\.pdf/);
+pdfText = execFileSync('pdftotext', ['-layout', PDFS + '/Manager Morrow - July 2026.pdf', '-']).toString();
+ok(pdfText.includes('Paid on') && pdfText.includes('€530.59'), 'July PDF with its payment');
+await page.click('[data-act="sheet"][data-sheet="summary"]');
+await page.waitForSelector('#sheet-scale .st-kpis');
+await page.waitForTimeout(400);
+await shot('18-summary', { fullPage: true });
+await page.click('[data-act="save-pdf"]');
+await waitToast(/Saved Manager Morrow - Summary Jul to Aug 2026\.pdf/);
+pdfText = execFileSync('pdftotext', ['-layout', PDFS + '/Manager Morrow - Summary Jul to Aug 2026.pdf', '-']).toString();
+for (const piece of ['Manager summary', 'Summary for', 'Jul – Aug 2026 (07/2026 – 08/2026)', 'July 2026 (07/2026)', 'August 2026 (08/2026)', '€530.59', '€352.11', '€882.70', 'Still to pay', 'Not paid', 'Paid on']) {
+  ok(pdfText.includes(piece), 'summary PDF has "' + piece + '"');
+}
+execFileSync('pdftoppm', ['-r', '80', '-png', '-f', '1', '-l', '1', PDFS + '/Manager Morrow - Summary Jul to Aug 2026.pdf', SP + '/out/desk-summary']);
+await page.click('.side-foot [data-page="settings"]');
+
 // ---- lock, wrong password, unlock
 await page.click('[data-act="lock"]');
 await page.waitForSelector('#unlock-pw');
@@ -302,8 +404,11 @@ await page.waitForSelector('#unlock-pw');
 await page.fill('#unlock-pw', 'open sesame');
 await page.click('[data-act="unlock"]');
 await page.waitForSelector('tbody tr');
-eq(await page.locator('tbody tr').count(), 4);
+eq(await page.locator('tbody tr').count(), 2);                 // the newest month first
+eq(await text('.hero-label'), 'Morrow’s share for August 2026 (08/2026)');
+await page.click('.month-nav .month-step:first-child');
 eq(await text('.hero-label'), 'Morrow’s share for July 2026 (07/2026)');
+ok((await text('.notice.good')).startsWith('Paid on '), 'July is still paid after a restart');
 
 // ---- the helper turns strangers away
 const H = { Host: '127.0.0.1:47615' };

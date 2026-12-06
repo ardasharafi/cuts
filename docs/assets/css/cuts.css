@@ -26,8 +26,35 @@
 .gone .logo-mark { margin-bottom: 14px; }
 .gone p { margin: 0; color: rgba(255, 255, 255, 0.75); }
 
-/* iPhone: three tabs instead of seven */
+/* months: the month switcher beside the page actions (the kit's period button) */
+.month-nav { display: inline-flex; align-items: center; gap: 2px; }
+.month-nav .period-btn { min-width: 250px; }
+.period-btn .period-text { flex: 1; min-width: 0; }
+.period-btn .g { white-space: nowrap; }
+.month-step:disabled { opacity: 0.35; cursor: default; }
+.month-step:disabled:hover { background: transparent; color: var(--ink-2); }
+.month-pop { min-width: 340px; max-height: min(70vh, 520px); overflow: auto; }
+.pop-right { display: inline-flex; align-items: center; gap: 8px; }
+.hero-side { display: flex; flex-direction: column; align-items: flex-end; gap: 10px; flex-shrink: 0; }
+.notice.good { background: var(--good-bg); color: var(--good-ink); border-color: var(--good-line); }
+.notice.good > svg { color: var(--good); }
+.notice-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.chart-month { cursor: pointer; }
+.months-tbl td .status { vertical-align: middle; }
+.months-tbl .num .sub { text-align: right; }
+
+/* iPhone: four tabs instead of seven */
 .phone-tabs.tabs-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.phone-tabs.tabs-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.phone-shell .page-actions .month-nav { flex: 1 1 100%; }
+.phone-shell .month-nav .period-btn { flex: 1 1 auto; min-width: 0; }
+.phone-shell .month-nav .icon-btn { width: 40px; height: 46px; }
+.phone-shell .page-actions > .seg { flex: 1 1 100%; }
+.phone-shell .page-actions > .seg button { flex: 1 1 0; }
+.is-phone .notice-actions { flex: 1 1 100%; }
+.is-phone .notice-actions .btn { flex: 1 1 auto; justify-content: center; }
+.is-phone .hero-top { flex-wrap: wrap; }
+.is-phone .hero-side { flex-direction: row; align-items: center; }
 .is-phone .rate-input.pct { width: 110px; }
 .is-phone .lock-card .row.wrap .btn { flex: 1 1 auto; }
 .is-phone .qr-wrap { justify-content: center; }

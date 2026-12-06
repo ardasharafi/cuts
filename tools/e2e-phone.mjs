@@ -1,5 +1,5 @@
 // The iPhone web app end to end: pair with the link from a computer, add an invoice,
-// type a share, sync both ways, make the PDF, lock and unlock.
+// type a share, sync both ways, a second month and its payment, the PDFs, lock and unlock.
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { writeFileSync, mkdirSync } from 'node:fs';
@@ -11,7 +11,9 @@ const { chromium, devices } = require('playwright');
 
 const SP = process.argv[2];   // a scratch folder: screenshots go to shots/, other output to out/
 for (const d of ['/shots', '/out']) mkdirSync(SP + d, { recursive: true });
-const INVOICE = new URL('./sample/HaloNine_HaloNine_202607_2026-07_100231.pdf', import.meta.url).pathname;   // made up, see make-sample-invoice.mjs
+const sample = (name) => new URL('./sample/' + name, import.meta.url).pathname;   // made up, see make-sample-invoice.mjs
+const INVOICE = sample('HaloNine_HaloNine_202607_2026-07_100231.pdf');
+const AUGUST = [sample('HaloNine_HaloNine_202608_2026-08_100512.pdf'), sample('Teal_Teal_202608_2026-08_100513.pdf')];
 const PORT = 8771;
 const server = await serveStatic(new URL('../docs/', import.meta.url).pathname, PORT);
 const gh = fakeGitHub();
@@ -87,41 +89,92 @@ eq(rows.find((r) => r.name === 'HaloNine').total, 82219);
 // 5. the computer's change reaches the phone
 await pc.call('POST', '/api/mutate', { ops: [{ op: 'put', c: 'rows', id: 'r-teal', b: { name: 'Teal', total: 266284, cur: 'EUR', period: '2026-07', invoiceNo: '100233', customerId: '', file: '', pct: '12.5' } }] });
 await pc.call('POST', '/api/sync/now');
-await page.click('.phone-tabs .tab:nth-child(3)');
+await page.click('.phone-tabs [data-page="settings"]');
 await page.waitForSelector('[data-act="sync-now"]');
 await shot('06-settings');
 await page.click('[data-act="sync-now"]');
 await page.waitForTimeout(1500);
-await page.click('.phone-tabs .tab:nth-child(1)');
+await page.click('.phone-tabs [data-page="shares"]');
 await page.waitForFunction(() => document.querySelectorAll('tbody tr').length === 3);
 eq(await text('.hero-figure'), '€425.10');    // 10.02 + 82.22 + 332.86
 ok((await text('tfoot')).includes('€3,685.41'), 'total earnings ' + await text('tfoot'));
 
-// 6. the statement and its PDF
-await page.click('.phone-tabs .tab:nth-child(2)');
+// 6. August: its invoices go to their own month, July's shares fill in
+await page.setInputFiles('#file-input', AUGUST);
+await page.waitForFunction(() => /August 2026/.test((document.querySelector('.period-btn') || {}).textContent || ''), null, { timeout: 30000 });
+eq(await page.locator('tbody tr').count(), 2);
+eq(await text('.page-sub'), '2 artists in August 2026 (08/2026), 2 without a share');
+ok((await text('.notice')).includes('They all had a share in an earlier month'), 'notice: ' + await text('.notice'));
+await page.click('[data-act="fill-shares"]');
+await page.waitForFunction(() => document.querySelector('.hero-figure').textContent.trim() === '€304.10');   // 64.05 + 240.05
+await page.waitForTimeout(1200);
+await shot('06-august');
+await page.click('[data-act="month-menu"]');
+await page.waitForSelector('.month-pop');
+await shot('07-month-menu');
+await page.click('.month-pop [data-month="2026-07"]');
+eq(await text('.hero-figure'), '€425.10');
+eq(await page.locator('tbody tr').count(), 3);
+
+// 7. Months: what is still to pay; July is paid
+await page.click('.phone-tabs [data-page="months"]');
+await page.waitForSelector('.months-tbl');
+eq(await text('.hero-figure'), '€729.20');
+eq(await text('.phone-tabs [data-page="months"] .tab-count'), '2');
+await page.waitForTimeout(1200);
+await shot('08-months');
+await page.click('.months-tbl tr[data-month="2026-07"] .status');
+await page.waitForSelector('.modal #m-paid-on');
+await shot('09-mark-paid');
+await page.click('.modal .btn-primary');
+await page.waitForSelector('.modal', { state: 'detached' });
+eq(await text('.hero-figure'), '€304.10');
+ok((await text('.months-tbl tr[data-month="2026-07"]')).includes('Paid'), 'July is paid');
+await page.waitForTimeout(3500);
+await pc.call('POST', '/api/sync/now');
+eq((await pc.call('GET', '/api/data')).colls.months.map((m) => [m.id, m.b.paid, m.b.amounts]), [['2026-07', true, { EUR: 42510 }]]);
+// a paid month is closed: no share fields until Make changes
+await page.click('.months-tbl tr[data-month="2026-07"]');
+await page.waitForSelector('.notice.good');
+eq(await page.locator('tbody input[data-input="pct"]').count(), 0);
+await page.waitForTimeout(1200);
+await shot('10-july-paid');
+
+// 8. the statement of July and its PDF, then the summary of all months
+await page.click('.phone-tabs [data-page="statement"]');
 await page.waitForSelector('#sheet-scale .st-sheet');
 ok((await text('.st-name')) === 'Morrow', 'statement name');
+ok((await text('#sheet-scale .st-status.paid')).includes('Paid on '), 'the paid line is on the statement');
 await page.waitForTimeout(500);
-await shot('07-statement');
+await shot('11-statement');
 await page.click('[data-act="save-pdf"]');
 await page.waitForSelector('.modal .modal-title', { timeout: 60000 });
 ok((await text('.modal .modal-title')) === 'Manager Morrow - July 2026.pdf', 'pdf name: ' + await text('.modal .modal-title'));
-await shot('08-pdf-ready');
+await shot('12-pdf-ready');
 const [download] = await Promise.all([page.waitForEvent('download'), page.click('.modal .btn-primary')]);
 await download.saveAs(SP + '/out/phone-statement.pdf');
 ok(true, 'the PDF was handed over');
+await page.keyboard.press('Escape');
+await page.click('[data-act="sheet"][data-sheet="summary"]');
+await page.waitForSelector('#sheet-scale .st-kpis');
+ok((await text('#sheet-scale')).includes('Still to pay'), 'summary sheet');
+await page.waitForTimeout(500);
+await shot('13-summary');
+await page.click('[data-act="save-pdf"]');
+await page.waitForSelector('.modal .modal-title', { timeout: 60000 });
+eq(await text('.modal .modal-title'), 'Manager Morrow - Summary Jul to Aug 2026.pdf');
 
-// 7. lock and unlock
+// 9. lock and unlock
 await page.keyboard.press('Escape');
 await page.click('.phone-lock');
 await page.waitForSelector('#unlock-pw');
-await shot('09-locked');
+await shot('14-locked');
 ok(!(await page.content()).includes('HaloNine'), 'nothing is shown while locked');
 await page.fill('#unlock-pw', 'open sesame');
 await page.click('[data-act="unlock"]');
 await page.waitForSelector('tbody tr');
 
-// 8. what the phone keeps is locked
+// 10. what the phone keeps is locked
 const stored = await page.evaluate(() => JSON.stringify(Object.fromEntries(Object.entries(localStorage))));
 ok(!stored.includes('HaloNine') && !stored.includes('github_pat_'), 'the phone stores only locked data');
 ok(Object.keys(JSON.parse(stored)).every((k) => k.startsWith('cuts.')), 'storage keys: ' + Object.keys(JSON.parse(stored)).join(', '));

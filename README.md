@@ -3,6 +3,10 @@
 Cuts works out a manager's share of artists' earnings. Add the invoice PDFs, type
 the percentage for each artist, and save one statement for the manager as a PDF.
 
+Every month is kept apart: each invoice goes to the month on it, each month has its
+own statement and is paid on its own. A paid month is closed for changes, the Months
+page shows what is still to pay, and a summary PDF covers every month.
+
 - **iPhone:** open <https://ardasharafi.github.io/cuts/>, or scan the QR code in Cuts
   on the computer: Settings, Sync with GitHub, Use Cuts on your iPhone.
 - **Windows:** `Cuts.exe`, built from this repository (see below).
@@ -49,9 +53,9 @@ node tools/e2e-desktop.mjs <scratch folder>  # the Windows app, helper included
 The end-to-end tests need Playwright with Chromium; the desktop one also uses
 `pdftotext`, `pdffonts`, `pdfinfo`, `pdftoppm` and Python with OpenCV.
 
-Every name and invoice number in the tests is invented. So is the invoice they read,
-`tools/sample/HaloNine_HaloNine_202607_2026-07_100231.pdf`, which
-`tools/make-sample-invoice.mjs` writes. To check a real invoice, pass its path to
+Every name and invoice number in the tests is invented. So are the invoices they read
+in `tools/sample/` (one for July, two for August), which `tools/make-sample-invoice.mjs`
+writes. To check a real invoice, pass its path to
 `test-lib.mjs`; it prints what was read. Real invoices never belong in this repository.
 
 ## A new version

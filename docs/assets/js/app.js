@@ -24,6 +24,7 @@ let native = null;       // the computer's helper: { version, pdfDir, dataDir }
 const ICONS = Object.assign({}, window.ICONS || {}, {
   // not in the kit: drawn in the same style (24 grid, 1.8 stroke, round caps)
   print: '<path d="M7 9V4h10v5"/><rect x="4" y="9" width="16" height="8" rx="2.2"/><path d="M7 14h10v6H7z"/>',
+  left: '<path d="m14 7-5 5 5 5"/>',
 });
 
 function icon(name, size = 18) {
@@ -34,9 +35,14 @@ function icon(name, size = 18) {
 
 const st = {
   server: null,                               // what the engine says: set up? locked? syncing?
-  db: null,                                   // { rows: { id: record }, settings: { key: { value } } }
+  db: null,                                   // { rows: { id: record }, settings: { key: { value } }, months: { '2026-07': { paid, paidOn, amounts } } }
   rev: -1,
-  page: 'shares',                             // shares | statement | settings
+  page: 'shares',                             // shares | months | statement | settings
+  month: '',                                  // the month on screen, "2026-08"; empty: the newest
+  sheet: 'month',                             // the statement page shows: month | summary
+  unlocked: new Set(),                        // paid months opened for changes until Done or Lock
+  monthsFilter: 'all',                        // the months table: all | unpaid | paid
+  monthsCur: '',
   q: '',
   cur: 'all',
   heroCur: '',
@@ -144,7 +150,7 @@ function refreshState() {
 
 async function loadData() {
   const res = await api.get('/api/data');
-  const db = { rows: {}, settings: {} };
+  const db = { rows: {}, settings: {}, months: {} };
   Object.keys(res.colls || {}).forEach((c) => {
     db[c] = db[c] || {};
     res.colls[c].forEach((r) => { db[c][r.id] = Object.assign({}, r.b, { id: r.id }); });
@@ -162,6 +168,7 @@ function rowBody(row) {
 const putRow = (row) => ({ op: 'put', c: 'rows', id: row.id, b: rowBody(row) });
 const delRow = (id) => ({ op: 'del', c: 'rows', id });
 const setOp = (key, value) => ({ op: 'put', c: 'settings', id: key, b: { value } });
+const putMonth = (key, body) => ({ op: 'put', c: 'months', id: key, b: body });
 
 async function commit(ops) {
   if (!ops.length) return null;
@@ -268,9 +275,69 @@ function visibleRows(all) {
   return rows;
 }
 
-function statementModel() {
+/* ---------------------------------------------------------------- months */
+
+function monthRecords() {
+  return (st.db && st.db.months) || {};
+}
+
+/* Everything the pages need: all rows, the months (newest first) and the month on screen. */
+function view() {
+  const all = computed();
+  const months = L.monthsOverview(all, monthRecords());
+  const month = currentMonth(months);
+  return { all, months, month, rows: month ? month.rows : [] };
+}
+
+/* The month on screen. When it has gone (its last artist was deleted), the nearest earlier
+   month takes its place, or the newest. */
+function currentMonth(months) {
+  if (!months.length) return null;
+  let m = months.find((x) => x.key === st.month);
+  if (!m) {
+    m = (st.month && months.find((x) => x.key !== L.NO_MONTH && x.key < st.month)) || months[0];
+    st.month = m.key;
+  }
+  return m;
+}
+
+/* A paid month is closed: its shares and invoices stay as they were paid. */
+function isLocked(m) {
+  return !!(m && m.paid && !st.unlocked.has(m.key));
+}
+
+function lockedMonth(key) {
+  const rec = monthRecords()[key];
+  return !!(rec && rec.paid === true && !st.unlocked.has(key));
+}
+
+/* Where new rows go when nothing else says: the month on screen, or this month. */
+function targetMonth() {
+  return st.month && st.month !== L.NO_MONTH ? st.month : L.currentPeriod();
+}
+
+function showMonth(key) {
+  if (key !== st.month) {
+    st.month = key;
+    st.selected.clear();
+    st.growBar = true;
+  }
+}
+
+function statementModel(m) {
   const s = settings();
-  return { business: s.business, manager: s.manager, issued: new Date(), rows: computed() };
+  const paid = m && m.paid && m.paidOn ? { on: m.paidOn, amounts: m.changed ? m.paidAmounts : null } : null;
+  return { business: s.business, manager: s.manager, issued: new Date(), month: m ? m.key : '', rows: m ? m.rows : [], paid };
+}
+
+function summaryModel(months) {
+  const s = settings();
+  return { business: s.business, manager: s.manager, issued: new Date(), months: months.filter((m) => m.key !== L.NO_MONTH) };
+}
+
+/* "€312.40", or "€312.40 and $20.00" */
+function amountsText(totals) {
+  return totals.map((t) => L.formatMoney(t.amount, t.cur)).join(' and ') || L.formatMoney(0, 'EUR');
 }
 
 function managerName() {
@@ -329,10 +396,11 @@ function navItem(page, iconName, label, count, countLabel) {
     (count ? '<span class="nav-count" aria-label="' + L.esc(countLabel) + '">' + count + '</span>' : '') + '</button>';
 }
 
-function sidebar(missing) {
+function sidebar(missing, unpaid) {
   return '<aside class="side"><div class="side-brand">' + L.logoMark(34, 'dark') + '<span class="word">' + L.APP_NAME + '</span></div>' +
     '<nav class="nav" aria-label="Main">' +
     navItem('shares', 'overview', 'Shares', missing, L.plural(missing, 'artist') + ' without a share') +
+    navItem('months', 'calendar', 'Months', unpaid, L.plural(unpaid, 'month') + ' not paid') +
     navItem('statement', 'file', 'Statement') +
     '</nav><div class="side-foot">' + navItem('settings', 'settings', 'Settings') +
     '<div class="side-sep"></div><div id="sync-slot">' + syncChip() + '</div>' +
@@ -345,48 +413,125 @@ function phoneTop() {
     '<button type="button" class="icon-btn phone-lock" aria-label="Lock" data-act="lock">' + icon('lock', 20) + '</button></header>';
 }
 
-function phoneTabs(missing) {
-  const tab = (page, label, iconName, count) => {
+function phoneTabs(missing, unpaid) {
+  const tab = (page, label, iconName, count, countLabel) => {
     const active = st.page === page;
     return '<button type="button" class="tab' + (active ? ' active' : '') + '"' + (active ? ' aria-current="page"' : '') + ' data-act="nav" data-page="' + page + '">' +
-      '<span class="tab-ico">' + icon(iconName, 21) + (count ? '<span class="tab-count" aria-label="' + count + ' without a share">' + count + '</span>' : '') + '</span>' +
+      '<span class="tab-ico">' + icon(iconName, 21) + (count ? '<span class="tab-count" aria-label="' + L.esc(countLabel) + '">' + count + '</span>' : '') + '</span>' +
       '<span class="tab-label">' + label + '</span></button>';
   };
-  return '<nav class="phone-tabs tabs-3" aria-label="Main">' + tab('shares', 'Shares', 'overview', missing) + tab('statement', 'Statement', 'file') + tab('settings', 'Settings', 'settings') + '</nav>';
+  return '<nav class="phone-tabs tabs-4" aria-label="Main">' +
+    tab('shares', 'Shares', 'overview', missing, L.plural(missing, 'artist') + ' without a share') +
+    tab('months', 'Months', 'calendar', unpaid, L.plural(unpaid, 'month') + ' not paid') +
+    tab('statement', 'Statement', 'file') + tab('settings', 'Settings', 'settings') + '</nav>';
 }
 
-function shell(all) {
-  const missing = all.filter((r) => r.amount == null).length;
+function shell(v) {
+  const missing = v.month && !isLocked(v.month) ? v.month.missing : 0;
+  const unpaid = v.months.filter((m) => m.key !== L.NO_MONTH && !m.paid).length;
   let page;
   if (st.page === 'settings') page = settingsPage();
-  else if (st.page === 'statement') page = statementPage(all);
-  else page = sharesPage(all);
-  if (PHONE) return '<div class="shell phone-shell">' + phoneTop() + '<main class="main" id="main"><div>' + page + '</div></main>' + phoneTabs(missing) + '</div>';
-  return '<div class="shell">' + sidebar(missing) + '<main class="main" id="main"><div>' + page + '</div></main></div>';
+  else if (st.page === 'statement') page = statementPage(v);
+  else if (st.page === 'months') page = monthsPage(v);
+  else page = sharesPage(v);
+  if (PHONE) return '<div class="shell phone-shell">' + phoneTop() + '<main class="main" id="main"><div>' + page + '</div></main>' + phoneTabs(missing, unpaid) + '</div>';
+  return '<div class="shell">' + sidebar(missing, unpaid) + '<main class="main" id="main"><div>' + page + '</div></main></div>';
+}
+
+/* ---------------------------------------------------------------- the month switcher */
+
+/* ‹ [August 2026 (08/2026) / 10 Mordad – 9 Shahrivar 1405 ▾] › */
+function monthNav(v) {
+  const months = v.months;
+  const i = months.indexOf(v.month);
+  const older = months[i + 1] || null;
+  const newer = i > 0 ? months[i - 1] : null;
+  const step = (m, iconName, label) => '<button type="button" class="icon-btn month-step" data-act="month-step" data-month="' + (m ? L.esc(m.key) + '"' + ' data-tip="' + L.esc(m.label) + '"' : '" disabled') +
+    ' aria-label="' + label + (m ? ': ' + L.esc(m.label) : '') + '">' + icon(iconName) + '</button>';
+  const j = L.monthJalali(v.month.key);
+  return '<div class="month-nav" role="group" aria-label="Month">' + step(older, 'left', 'Earlier month') +
+    '<button type="button" class="period-btn" data-act="month-menu" aria-haspopup="true" aria-label="Month: ' + L.esc(v.month.label) + ', choose another">' + icon('calendar', 18) +
+    '<span class="period-text"><span class="g">' + L.esc(v.month.label) + '</span>' + (j ? '<span class="j">' + L.esc(j) + '</span>' : '') + '</span>' + icon('down', 16) + '</button>' +
+    step(newer, 'right', 'Later month') + '</div>';
+}
+
+let popEl = null;
+
+function closePop() {
+  if (!popEl) return;
+  popEl.remove();
+  popEl = null;
+  document.removeEventListener('mousedown', popOutside, true);
+}
+function popOutside(event) {
+  if (popEl && !popEl.contains(event.target) && !event.target.closest('[data-act="month-menu"]')) closePop();
+}
+
+/* The list of months under the month button: each month with its amount and whether it is paid. */
+function openMonthMenu(anchor) {
+  if (popEl) { closePop(); return; }
+  const v = view();
+  const node = document.createElement('div');
+  node.className = 'pop month-pop';
+  node.setAttribute('role', 'dialog');
+  node.setAttribute('aria-label', 'Choose a month');
+  node.innerHTML = '<div class="pop-label">Month</div>' + v.months.map((m) => {
+    const on = v.month && m.key === v.month.key;
+    const status = m.key === L.NO_MONTH ? L.plural(m.count, 'artist') : amountsText(m.totals) + (m.paid ? ', paid' : ', not paid');
+    return '<button type="button" class="pop-item' + (on ? ' on' : '') + '" data-month="' + L.esc(m.key) + '"' + (on ? ' aria-current="true"' : '') + '>' +
+      '<span>' + L.esc(m.label) + '</span><span class="pop-right"><span class="faint">' + L.esc(status) + '</span>' + (on ? icon('check', 16) : '') + '</span></button>';
+  }).join('') + '<div class="pop-sep"></div><button type="button" class="pop-item" data-go="months"><span>All months</span><span class="pop-right">' + icon('right', 16) + '</span></button>';
+  node.addEventListener('click', (event) => {
+    const item = event.target.closest('button');
+    if (!item) return;
+    closePop();
+    if (item.dataset.go) { go('months'); return; }
+    if (item.dataset.month) { flushRows().catch(() => {}); showMonth(item.dataset.month); render(); }
+  });
+  node.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') { event.stopPropagation(); closePop(); anchor.focus(); }
+  });
+  popEl = node;
+  document.body.appendChild(node);
+  const r = anchor.getBoundingClientRect();
+  const w = node.offsetWidth;
+  const h = node.offsetHeight;
+  let left = Math.max(12, Math.min(r.left, window.innerWidth - w - 12));
+  let top = r.bottom + 8;
+  if (top + h > window.innerHeight - 12) top = Math.max(12, r.top - h - 8);
+  node.style.left = Math.round(left) + 'px';
+  node.style.top = Math.round(top) + 'px';
+  document.addEventListener('mousedown', popOutside, true);
+  const current = $('.pop-item.on', node) || $('.pop-item', node);
+  if (current && !PHONE) current.focus();
+}
+
+/* the status pill: Paid / Not paid. A click marks the month as paid, or asks to undo that. */
+function statusPill(m) {
+  if (!m || m.key === L.NO_MONTH) return '';
+  if (m.paid) {
+    return '<button type="button" class="status paid" data-act="month-paid" data-month="' + L.esc(m.key) + '" data-tip="' + L.esc(m.paidOn ? 'Paid on ' + L.formatDay(m.paidOn) : 'Paid') + '" aria-label="' + L.esc(m.name) + ' is paid. Mark as not paid">' + icon('paid', 16) + 'Paid</button>';
+  }
+  return '<button type="button" class="status unpaid" data-act="month-paid" data-month="' + L.esc(m.key) + '" data-tip="Mark as paid" aria-label="' + L.esc(m.name) + ' is not paid. Mark as paid">' + icon('circle', 16) + 'Not paid</button>';
 }
 
 /* ---------------------------------------------------------------- page: shares */
 
-function spanOf(all) {
-  return L.periodSpan(all.map((r) => r.period), L.currentPeriod());
-}
-
-function sharesSub(all) {
-  if (!all.length) return 'Add the invoice PDFs. Cuts reads the total earnings from each one, you type the share.';
-  const missing = all.filter((r) => r.amount == null).length;
-  const span = spanOf(all);
-  let text = L.plural(all.length, 'artist') + (span.single ? ' in ' : ' from ') + span.label;
-  if (missing) text += ', ' + missing + ' without a share';
+function sharesSub(v) {
+  if (!v.month) return 'Add the invoice PDFs. Cuts reads the total earnings from each one, you type the share.';
+  const m = v.month;
+  let text = L.plural(m.count, 'artist') + ' in ' + m.label;
+  if (m.missing) text += ', ' + m.missing + ' without a share';
   return text;
 }
 
-function heroPanel(all) {
-  const totals = L.totalsByCurrency(all);
+function heroPanel(m) {
+  const all = m.rows;
+  const totals = m.totals;
   if (!totals.some((t) => t.cur === st.heroCur)) st.heroCur = totals[0].cur;
   const t = totals.find((x) => x.cur === st.heroCur);
-  const span = spanOf(all.filter((r) => r.cur === t.cur));
   const name = managerName();
-  const label = (name ? L.esc(name) + '’s share' : 'Manager share') + ' for ' + L.esc(span.label);
+  const label = (name ? L.esc(name) + '’s share' : 'Manager share') + ' for ' + L.esc(m.label);
   const ratio = L.formatRatio(t.amount, t.countedEarnings);
   let sub;
   if (!t.counted) sub = 'Type a share for an artist to see the amount';
@@ -410,7 +555,7 @@ function heroPanel(all) {
   return '<section class="panel hero"><div class="hero-top"><div>' +
     '<div class="hero-label">' + label + '</div>' +
     '<div class="hero-figure">' + L.formatMoney(t.amount, t.cur) + '</div>' +
-    '<div class="hero-sub">' + L.esc(sub) + '</div></div>' + seg + '</div>' +
+    '<div class="hero-sub">' + L.esc(sub) + '</div></div><div class="hero-side">' + statusPill(m) + seg + '</div></div>' +
     '<div class="splitbar">' + part(managerLabel, t.amount, mineRatio, '#6b46c1', false) + part('Rest of the earnings', rest, restRatio, '#d6cfe3', true) + '</div>' +
     '<div class="legend"><span class="legend-item"><span class="swatch" style="background: #6b46c1;"></span>' + L.esc(managerLabel) + '</span>' +
     '<span class="legend-item"><span class="swatch" style="background: #d6cfe3;"></span>Rest of the earnings</span></div></section>';
@@ -423,33 +568,34 @@ function sortHeader(key, label, numeric) {
     '<button type="button" class="th-btn" data-act="sort" data-key="' + key + '">' + label + '<span class="sort-arrow" aria-hidden="true">' + arrow + '</span></button></th>';
 }
 
+/* Under the name: the invoice. The month is at the top of the page. */
 function rowSub(row) {
-  const bits = [];
-  if (row.period) bits.push(L.periodLabel(row.period));
-  if (row.invoiceNo) bits.push((bits.length ? 'invoice ' : 'Invoice ') + row.invoiceNo);
-  if (!bits.length) bits.push('Added by hand');
-  return bits.join(', ');
+  if (row.invoiceNo) return 'Invoice ' + row.invoiceNo;
+  return row.file ? 'From ' + row.file : 'Added by hand';
 }
 
-function tableRow(row) {
+function tableRow(row, locked) {
   const selected = st.selected.has(row.id);
   const name = L.esc(row.name);
   const id = L.esc(row.id);
+  const share = locked
+    ? '<td class="num" data-label="Share %">' + (row.milli != null ? L.formatPercent(row.milli) : '<span class="faint">—</span>') + '</td>'
+    : '<td class="num" data-label="Share %"><input class="input rate-input pct' + (row.pctState === 'invalid' ? ' invalid' : '') + '" inputmode="decimal" autocomplete="off" spellcheck="false" placeholder="%" data-input="pct" data-id="' + id + '" data-fk="pct-' + id + '" aria-label="Share in percent for ' + name + '"' +
+      (row.pctState === 'invalid' ? ' data-tip="Type a number from 0 to 100"' : '') + ' value="' + L.esc(row.pct) + '"></td>';
   return '<tr class="' + (selected ? 'selected' : '') + '" data-row="' + id + '">' +
-    '<td class="check-col" data-label=""><label class="check"><input type="checkbox" data-act="check" data-id="' + id + '"' + (selected ? ' checked' : '') + ' aria-label="Select ' + name + '"></label></td>' +
+    (locked ? '' : '<td class="check-col" data-label=""><label class="check"><input type="checkbox" data-act="check" data-id="' + id + '"' + (selected ? ' checked' : '') + ' aria-label="Select ' + name + '"></label></td>') +
     '<td class="cell-main"><div class="who">' + L.avatar(row.name) + '<div class="who-text"><div class="who-name">' + name + '</div><span class="sub">' + L.esc(rowSub(row)) + '</span></div></div></td>' +
-    '<td class="num" data-label="Total earnings">' + L.formatMoney(row.total, row.cur) + '</td>' +
-    '<td class="num" data-label="Share %"><input class="input rate-input pct' + (row.pctState === 'invalid' ? ' invalid' : '') + '" inputmode="decimal" autocomplete="off" spellcheck="false" placeholder="%" data-input="pct" data-id="' + id + '" data-fk="pct-' + id + '" aria-label="Share in percent for ' + name + '"' +
-    (row.pctState === 'invalid' ? ' data-tip="Type a number from 0 to 100"' : '') + ' value="' + L.esc(row.pct) + '"></td>' +
+    '<td class="num" data-label="Total earnings">' + L.formatMoney(row.total, row.cur) + '</td>' + share +
     '<td class="num strong" data-label="Manager amount">' + (row.amount != null ? L.formatMoney(row.amount, row.cur) : '<span class="faint">—</span>') + '</td>' +
-    '<td class="act-col"><button type="button" class="icon-btn" data-act="edit" data-id="' + id + '" data-tip="Edit artist" aria-label="Edit ' + name + '">' + icon('edit') + '</button>' +
-    '<button type="button" class="icon-btn danger" data-act="delete" data-id="' + id + '" data-tip="Delete this artist" aria-label="Delete ' + name + '">' + icon('trash') + '</button></td></tr>';
+    (locked ? '' : '<td class="act-col"><button type="button" class="icon-btn" data-act="edit" data-id="' + id + '" data-tip="Edit artist" aria-label="Edit ' + name + '">' + icon('edit') + '</button>' +
+      '<button type="button" class="icon-btn danger" data-act="delete" data-id="' + id + '" data-tip="Delete this artist" aria-label="Delete ' + name + '">' + icon('trash') + '</button></td>') + '</tr>';
 }
 
-function tablePanel(all) {
+function tablePanel(m, locked) {
+  const all = m.rows;
   const rows = visibleRows(all);
   st.lastOrder = rows.map((r) => r.id);
-  const totals = L.totalsByCurrency(all);
+  const totals = m.totals;
   const shownTotals = L.totalsByCurrency(rows);
   const allChecked = rows.length > 0 && rows.every((r) => st.selected.has(r.id));
   const seg = totals.length > 1
@@ -458,7 +604,7 @@ function tablePanel(all) {
     : '';
   const toolbar = '<div class="toolbar"><label class="search">' + icon('search', 16) +
     '<input class="input" type="search" placeholder="Search artists" aria-label="Search artists" data-input="q" data-fk="q" value="' + L.esc(st.q) + '"></label>' + seg +
-    '<div class="spacer"></div><button type="button" class="btn btn-sm" data-act="add-manual" data-tip="For an artist without an invoice PDF">' + icon('plus', 16) + 'Add artist</button>' +
+    '<div class="spacer"></div>' + (locked ? '' : '<button type="button" class="btn btn-sm" data-act="add-manual" data-tip="For an artist without an invoice PDF">' + icon('plus', 16) + 'Add artist</button>') +
     '<span class="faint small">' + L.plural(rows.length, 'row') + '</span></div>';
 
   if (!rows.length) {
@@ -467,15 +613,15 @@ function tablePanel(all) {
   }
 
   const foot = shownTotals.map((t) =>
-    '<tr><td class="check-col" data-label=""></td><td class="cell-main">Total' + (shownTotals.length > 1 ? ' ' + L.esc(t.cur) : '') + '</td>' +
+    '<tr>' + (locked ? '' : '<td class="check-col" data-label=""></td>') + '<td class="cell-main">Total' + (shownTotals.length > 1 ? ' ' + L.esc(t.cur) : '') + '</td>' +
     '<td class="num" data-label="Total earnings">' + L.formatMoney(t.earnings, t.cur) + '</td>' +
     '<td class="num muted" data-label="Share %">' + (t.counted && t.counted === t.count ? L.formatRatio(t.amount, t.earnings) : '') + '</td>' +
-    '<td class="num" data-label="Manager amount">' + L.formatMoney(t.amount, t.cur) + '</td><td class="act-col"></td></tr>').join('');
+    '<td class="num" data-label="Manager amount">' + L.formatMoney(t.amount, t.cur) + '</td>' + (locked ? '' : '<td class="act-col"></td>') + '</tr>').join('');
 
   return '<section class="panel panel-flush">' + toolbar + '<div class="table-wrap"><table class="tbl"><thead><tr>' +
-    '<th class="check-col"><label class="check"><input type="checkbox" id="check-all" data-act="check-all"' + (allChecked ? ' checked' : '') + ' aria-label="Select all"></label></th>' +
+    (locked ? '' : '<th class="check-col"><label class="check"><input type="checkbox" id="check-all" data-act="check-all"' + (allChecked ? ' checked' : '') + ' aria-label="Select all"></label></th>') +
     sortHeader('name', 'Artist', false) + sortHeader('total', 'Total earnings', true) + sortHeader('pct', 'Share %', true) + sortHeader('amount', 'Manager amount', true) +
-    '<th class="act-col"></th></tr></thead><tbody>' + rows.map(tableRow).join('') + '</tbody><tfoot>' + foot + '</tfoot></table></div></section>';
+    (locked ? '' : '<th class="act-col"></th>') + '</tr></thead><tbody>' + rows.map((r) => tableRow(r, locked)).join('') + '</tbody><tfoot>' + foot + '</tfoot></table></div></section>';
 }
 
 function selectedIds() {
@@ -491,50 +637,259 @@ function bulkBar() {
     '<button type="button" class="icon-btn" data-act="bulk-clear" aria-label="Clear selection">' + icon('x') + '</button></div>';
 }
 
-function sharesPage(all) {
-  const head = '<header class="page-head"><div><h1 class="page-title">Manager share</h1><div class="page-sub">' + L.esc(sharesSub(all)) + '</div></div>';
-  if (!all.length) {
+/* The months before this one, newest first, for "Use July’s shares". */
+function earlierMonths(v) {
+  return v.months.filter((m) => m.key !== L.NO_MONTH && v.month && v.month.key !== L.NO_MONTH && m.key < v.month.key);
+}
+
+/* What "Use earlier shares" would fill in for the month on screen. */
+function sharesToFill(v) {
+  if (!v.month || v.month.key === L.NO_MONTH || isLocked(v.month)) return [];
+  return L.earlierShares(v.month.rows, earlierMonths(v));
+}
+
+function fillLabel(fills) {
+  const from = [...new Set(fills.map((f) => f.from))];
+  return from.length === 1 ? 'Use ' + L.monthName(from[0]).split(' ')[0] + '’s shares' : 'Use earlier shares';
+}
+
+/* The notices above the hero: a paid month, an amount that changed after it was paid,
+   artists without a month, artists without a share. */
+function monthNotices(v) {
+  const m = v.month;
+  const out = [];
+  const locked = isLocked(m);
+  if (m.key === L.NO_MONTH) {
+    out.push('<div class="notice">' + icon('alert') + '<div style="flex: 1;"><b>' + (m.count === 1 ? 'This artist has' : 'These artists have') + ' no month.</b>' +
+      '<div>Edit each one and pick the month of the invoice. Each month has its own statement and payment.</div></div></div>');
+  }
+  if (m.paid) {
+    const on = m.paidOn ? 'Paid on ' + L.formatDay(m.paidOn) + '.' : 'Paid.';
+    out.push('<div class="notice good">' + icon('paid') + '<div style="flex: 1;"><b>' + L.esc(on) + '</b><div>' +
+      (locked ? 'This month is closed, so its shares and invoices stay as they were paid.' : 'Open for changes. When you are done, close it again.') + '</div></div>' +
+      (locked ? '<button type="button" class="btn btn-sm" data-act="unlock-month">' + icon('edit', 16) + 'Make changes</button>'
+        : '<button type="button" class="btn btn-sm" data-act="relock-month">' + icon('lock', 16) + 'Done</button>') + '</div>');
+    if (m.changed) {
+      const paid = m.paidAmounts || {};
+      const before = Object.keys(paid).map((c) => L.formatMoney(paid[c], c)).join(' and ');
+      out.push('<div class="notice">' + icon('alert') + '<div style="flex: 1;"><b>The amount changed after it was paid.</b><div>Paid ' + L.esc(before) + ', now ' + L.esc(amountsText(m.totals)) + '.</div></div>' +
+        '<button type="button" class="btn btn-sm" data-act="month-repaid">Mark as paid again</button></div>');
+    }
+  }
+  if (m.missing && !locked) {
+    const invalid = m.rows.filter((r) => r.pctState === 'invalid').length;
+    const fills = sharesToFill(v);
+    const fromText = fills.length ? (fills.length === m.missing ? (m.missing === 1 ? 'It had' : 'They all had') : fills.length + ' of them had') + ' a share in an earlier month. ' : '';
+    out.push('<div class="notice">' + icon('alert') + '<div style="flex: 1;"><b>' + L.plural(m.missing, 'artist') + (m.missing === 1 ? ' has' : ' have') + ' no share yet.</b>' +
+      '<div>' + (invalid ? 'A share is a number from 0 to 100. ' : '') + L.esc(fromText) + 'Type a percentage in the Share column. Until then ' + (m.missing === 1 ? 'that amount is' : 'those amounts are') + ' not counted.</div></div>' +
+      '<div class="notice-actions">' + (fills.length ? '<button type="button" class="btn btn-sm" data-act="fill-shares">' + icon('copy', 16) + L.esc(fillLabel(fills)) + '</button>' : '') +
+      '<button type="button" class="btn btn-sm" data-act="next-missing">Go to the first one</button></div></div>');
+  }
+  return out.join('');
+}
+
+function sharesPage(v) {
+  const head = '<header class="page-head"><div><h1 class="page-title">Manager share</h1><div class="page-sub">' + L.esc(sharesSub(v)) + '</div></div>';
+  if (!v.month) {
     return head + '</header><div class="page-body"><section class="panel"><div class="empty">' +
-      '<div class="empty-title">No invoices yet</div><p>' + (PHONE ? 'Choose the invoice PDFs from Files.' : 'Choose the invoice PDFs, or drop them anywhere in this window.') + ' Each one becomes a row with its total earnings.</p>' +
+      '<div class="empty-title">No invoices yet</div><p>' + (PHONE ? 'Choose the invoice PDFs from Files.' : 'Choose the invoice PDFs, or drop them anywhere in this window.') + ' Each one becomes a row with its total earnings, in the month of the invoice.</p>' +
       '<button type="button" class="btn btn-primary" data-act="add-invoices">' + icon('import', 17) + 'Add invoices</button>' +
       '<button type="button" class="link-btn" data-act="add-manual">Add an artist by hand</button></div></section></div>';
   }
-  const counted = all.filter((r) => r.amount != null).length;
-  const missing = all.length - counted;
-  const invalid = all.filter((r) => r.pctState === 'invalid').length;
-  let notice = '';
-  if (missing) {
-    notice = '<div class="notice">' + icon('alert') + '<div style="flex: 1;"><b>' + L.plural(missing, 'artist') + (missing === 1 ? ' has' : ' have') + ' no share yet.</b>' +
-      '<div>' + (invalid ? 'A share is a number from 0 to 100. ' : '') + 'Type a percentage in the Share column. Until then ' + (missing === 1 ? 'that amount is' : 'those amounts are') + ' not counted.</div></div>' +
-      '<button type="button" class="btn btn-sm" data-act="next-missing">Go to the first one</button></div>';
-  }
-  return head + '<div class="page-actions">' +
+  const m = v.month;
+  const locked = isLocked(m);
+  const counted = m.rows.filter((r) => r.amount != null).length;
+  return head + '<div class="page-actions">' + monthNav(v) +
     '<button type="button" class="btn" data-act="add-invoices">' + icon('import', 17) + 'Add invoices</button>' +
-    '<button type="button" class="btn btn-primary" data-act="save-pdf"' + (counted ? '' : ' disabled') + '>' + icon('file', 17) + 'Save PDF</button>' +
-    '</div></header><div class="page-body">' + notice + heroPanel(all) + tablePanel(all) + bulkBar() + '</div>';
+    '<button type="button" class="btn btn-primary" data-act="save-pdf"' + (counted && m.key !== L.NO_MONTH ? '' : ' disabled') + '>' + icon('file', 17) + 'Save PDF</button>' +
+    '</div></header><div class="page-body">' + monthNotices(v) + heroPanel(m) + tablePanel(m, locked) + (locked ? '' : bulkBar()) + '</div>';
 }
 
 /* ---------------------------------------------------------------- page: statement */
 
-function statementPage(all) {
-  const head = '<header class="page-head"><div><h1 class="page-title">Statement</h1><div class="page-sub">' +
-    (all.length ? 'This is the PDF for ' + L.esc(managerName() || 'the manager') + ': ' + L.plural(all.length, 'artist') + ', ' + L.esc(spanOf(all).label) : 'The PDF for the manager shows up here.') + '</div></div>';
-  if (!all.length) {
+function statementPage(v) {
+  const summary = st.sheet === 'summary';
+  const who = L.esc(managerName() || 'the manager');
+  const real = v.months.filter((m) => m.key !== L.NO_MONTH);
+  let sub = 'The PDF for the manager shows up here.';
+  if (v.month && summary) sub = 'The summary for ' + who + ': ' + L.plural(real.length, 'month') + (real.length ? ', ' + L.esc(L.periodSpan(real.map((m) => m.key)).label) : '');
+  else if (v.month) sub = 'The PDF for ' + who + ': ' + L.plural(v.month.count, 'artist') + ', ' + L.esc(v.month.label);
+  const head = '<header class="page-head"><div><h1 class="page-title">Statement</h1><div class="page-sub">' + sub + '</div></div>';
+  if (!v.month) {
     return head + '</header><div class="page-body"><section class="panel"><div class="empty"><div class="empty-title">Nothing to show yet</div>' +
       '<p>Add the invoices first. The statement is drawn from them.</p>' +
       '<button type="button" class="btn btn-primary" data-act="add-invoices">' + icon('import', 17) + 'Add invoices</button></div></section></div>';
   }
-  const counted = all.filter((r) => r.amount != null).length;
+  const counted = summary ? real.some((m) => m.rows.some((r) => r.amount != null)) : v.month.key !== L.NO_MONTH && v.month.rows.some((r) => r.amount != null);
   let notice = '';
   if (!managerName()) {
     notice = '<div class="notice">' + icon('alert') + '<div style="flex: 1;"><b>The statement has no manager name.</b><div>Add it in Settings so it shows at the top of the PDF.</div></div>' +
       '<button type="button" class="btn btn-sm" data-act="nav" data-page="settings" data-focus="set-manager">Open settings</button></div>';
   }
-  return head + '<div class="page-actions">' +
+  if (!summary && v.month.key === L.NO_MONTH) {
+    notice += '<div class="notice">' + icon('alert') + '<div style="flex: 1;"><b>These artists have no month.</b><div>Give each one a month on the Shares page. Then each month has its own statement.</div></div></div>';
+  }
+  const seg = '<div class="seg" role="group" aria-label="What the PDF shows">' +
+    '<button type="button" class="' + (summary ? '' : 'on') + '" aria-pressed="' + !summary + '" data-act="sheet" data-sheet="month">One month</button>' +
+    '<button type="button" class="' + (summary ? 'on' : '') + '" aria-pressed="' + summary + '" data-act="sheet" data-sheet="summary">All months</button></div>';
+  const sheet = summary ? L.summaryHTML(summaryModel(v.months)) : L.statementHTML(statementModel(v.month));
+  return head + '<div class="page-actions">' + seg + (summary ? '' : monthNav(v)) +
     (PHONE ? '' : '<button type="button" class="btn" data-act="print">' + icon('print', 17) + 'Print</button>') +
     '<button type="button" class="btn btn-primary" data-act="save-pdf"' + (counted ? '' : ' disabled') + '>' + icon(PHONE ? 'share' : 'file', 17) + 'Save PDF</button>' +
     '</div></header><div class="page-body">' + notice +
-    '<div class="sheet-frame sheet-page" id="sheet-frame"><div class="sheet-scale" id="sheet-scale">' + L.statementHTML(statementModel()) + '</div></div></div>';
+    '<div class="sheet-frame sheet-page" id="sheet-frame"><div class="sheet-scale" id="sheet-scale">' + sheet + '</div></div></div>';
+}
+
+/* ---------------------------------------------------------------- page: months */
+
+function niceStep(max, count) {
+  if (max <= 0) return 100;
+  const raw = max / count;
+  const pow = Math.pow(10, Math.floor(Math.log10(raw)));
+  const unit = raw / pow;
+  return (unit <= 1 ? 1 : unit <= 2 ? 2 : unit <= 2.5 ? 2.5 : unit <= 5 ? 5 : 10) * pow;
+}
+
+function axisMoney(cents, cur) {
+  const sym = L.currencyInfo(cur).symbol;
+  const v = cents / 100;
+  if (v >= 10000) return sym + (Math.round(v / 100) / 10) + 'K';
+  return sym + (Number.isInteger(v) ? v.toLocaleString('en-US') : v.toLocaleString('en-US', { maximumFractionDigits: 2 }));
+}
+
+/* The manager's share of each month as bars (the kit's chart): the month on screen in violet. */
+function monthsChart(months, cur) {
+  const list = months.filter((m) => m.key !== L.NO_MONTH).slice(0, 12).reverse();
+  const values = list.map((m) => { const t = m.totals.find((x) => x.cur === cur); return t ? t.amount : 0; });
+  const W = 500, H = 220, left = 56, right = 8, top = 22, bottom = 28;
+  const max = Math.max(0, ...values);
+  const step = niceStep(max, 3);
+  const top0 = Math.max(step, Math.ceil(max / step) * step);
+  const plotW = W - left - right;
+  const plotH = H - top - bottom;
+  const band = plotW / Math.max(list.length, 1);
+  const bw = Math.min(24, band * 0.5);
+  const y = (val) => top + plotH - (val / top0) * plotH;
+  let out = '';
+  for (let tv = 0; tv <= top0 + 0.5; tv += step) {
+    out += '<line class="' + (tv === 0 ? 'base-line' : 'tick-line') + '" x1="' + left + '" x2="' + (W - right) + '" y1="' + y(tv).toFixed(2) + '" y2="' + y(tv).toFixed(2) + '"/>' +
+      '<text x="' + (left - 10) + '" y="' + (y(tv) + 4).toFixed(2) + '" text-anchor="end">' + L.esc(axisMoney(tv, cur)) + '</text>';
+  }
+  const years = new Set(list.map((m) => m.key.slice(0, 4)));
+  list.forEach((m, i) => {
+    const val = values[i];
+    const cx = left + band * i + band / 2;
+    const x = cx - bw / 2;
+    const y0 = y(val);
+    const h = top + plotH - y0;
+    const on = st.month === m.key;
+    const tip = m.label + '\n' + L.formatMoney(val, cur) + ', ' + (m.paid ? 'paid' : 'not paid');
+    let g = '<g data-tip="' + L.esc(tip) + '" data-act="open-month" data-month="' + L.esc(m.key) + '" class="chart-month"><rect class="hit" x="' + (left + band * i).toFixed(2) + '" y="' + top + '" width="' + band.toFixed(2) + '" height="' + plotH + '"/>';
+    if (h > 0.5) {
+      const r = Math.min(4, h);
+      g += '<path class="col" fill="' + (on ? '#6b46c1' : '#9d88d9') + '" d="M' + x.toFixed(2) + ' ' + (y0 + h).toFixed(2) + 'V' + (y0 + r).toFixed(2) + 'Q' + x.toFixed(2) + ' ' + y0.toFixed(2) + ' ' + (x + r).toFixed(2) + ' ' + y0.toFixed(2) +
+        'H' + (x + bw - r).toFixed(2) + 'Q' + (x + bw).toFixed(2) + ' ' + y0.toFixed(2) + ' ' + (x + bw).toFixed(2) + ' ' + (y0 + r).toFixed(2) + 'V' + (y0 + h).toFixed(2) + 'Z"/>';
+    }
+    if (on && val > 0) g += '<text class="value" x="' + cx.toFixed(2) + '" y="' + (y0 - 7).toFixed(2) + '" text-anchor="middle">' + L.esc(axisMoney(val, cur)) + '</text>';
+    const yy = years.size > 1 && (i === 0 || m.key.slice(5) === '01') ? ' ' + m.key.slice(2, 4) : '';
+    g += '<text x="' + cx.toFixed(2) + '" y="' + (H - 8) + '" text-anchor="middle">' + L.esc(L.monthShort(m.key) + yy) + '</text></g>';
+    out += g;
+  });
+  return '<svg class="chart" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + L.esc('Manager share per month: ' + list.map((m, i) => L.monthName(m.key) + ' ' + L.formatMoney(values[i], cur)).join(', ')) + '">' + out + '</svg>';
+}
+
+/* What is paid and what is still to pay, over every month. */
+function monthsTotals(months) {
+  const map = new Map();
+  months.filter((m) => m.key !== L.NO_MONTH).forEach((m) => m.totals.forEach((t) => {
+    if (!map.has(t.cur)) map.set(t.cur, { cur: t.cur, amount: 0, paid: 0, open: 0, openMonths: [] });
+    const c = map.get(t.cur);
+    c.amount += t.amount;
+    if (m.paid) c.paid += t.amount;
+    else { c.open += t.amount; c.openMonths.push(m); }
+  }));
+  return [...map.values()];
+}
+
+function monthsHero(v) {
+  const totals = monthsTotals(v.months);
+  if (!totals.some((t) => t.cur === st.monthsCur)) st.monthsCur = totals.length ? totals[0].cur : 'EUR';
+  const t = totals.find((x) => x.cur === st.monthsCur) || { cur: 'EUR', amount: 0, paid: 0, open: 0, openMonths: [] };
+  const name = managerName();
+  const unpaid = v.months.filter((m) => m.key !== L.NO_MONTH && !m.paid).reverse();   // oldest first
+  let sub;
+  if (!unpaid.length) sub = 'Every month is paid';
+  else if (unpaid.length <= 3) sub = 'For ' + unpaid.map((m) => m.name).join(', ').replace(/, ([^,]*)$/, ' and $1');
+  else sub = 'For ' + unpaid.length + ' months, from ' + unpaid[0].name + ' to ' + unpaid[unpaid.length - 1].name;
+  const part = (label, value, color, light) => {
+    const ratio = L.formatRatio(value, t.amount);
+    return '<div class="splitbar-part' + (light ? ' on-light' : '') + '" role="img" tabindex="0" aria-label="' + L.esc(label) + ': ' + L.formatMoney(value, t.cur) + ', ' + ratio +
+      '" data-tip="' + L.esc(label + '\n' + L.formatMoney(value, t.cur) + '  (' + ratio + ')') + '" data-label="' + ratio + '" data-grow="' + Math.max(value, 0) +
+      '" style="background: ' + color + '; flex-grow: ' + (st.growBar ? 0 : Math.max(value, 0)) + ';"></div>';
+  };
+  const seg = totals.length > 1
+    ? '<div class="seg" role="group" aria-label="Currency">' + totals.map((x) => '<button type="button" class="' + (x.cur === t.cur ? 'on' : '') + '" aria-pressed="' + (x.cur === t.cur) + '" data-act="months-cur" data-cur="' + L.esc(x.cur) + '">' + L.esc(x.cur) + '</button>').join('') + '</div>'
+    : '';
+  return '<section class="panel hero"><div class="hero-top"><div>' +
+    '<div class="hero-label">Still to pay' + (name ? ' ' + L.esc(name) : '') + '</div>' +
+    '<div class="hero-figure">' + L.formatMoney(t.open, t.cur) + '</div>' +
+    '<div class="hero-sub">' + L.esc(sub) + '</div></div>' + seg + '</div>' +
+    (t.amount > 0 ? '<div class="splitbar">' + part('Paid', t.paid, '#6b46c1', false) + part('Not paid', t.open, '#d89a00', true) + '</div>' +
+      '<div class="legend"><span class="legend-item"><span class="swatch" style="background: #6b46c1;"></span>Paid ' + L.formatMoney(t.paid, t.cur) + '</span>' +
+      '<span class="legend-item"><span class="swatch" style="background: #d89a00;"></span>Not paid ' + L.formatMoney(t.open, t.cur) + '</span></div>' : '') + '</section>';
+}
+
+function monthRow(m) {
+  const k = L.esc(m.key);
+  const money = (pick) => m.totals.map((t) => L.formatMoney(pick(t), t.cur)).join('<br>');
+  const j = L.monthJalali(m.key);
+  const on = st.month === m.key;
+  return '<tr class="row-link' + (on ? ' selected' : '') + '" data-act="open-month" data-month="' + k + '">' +
+    '<td class="cell-main"><div class="who-text"><div class="who-name">' + L.esc(m.label) + '</div>' + (j ? '<span class="sub">' + L.esc(j) + '</span>' : '') + '</div></td>' +
+    '<td class="num" data-label="Artists">' + m.count + (m.missing ? '<span class="sub">' + m.missing + ' without a share</span>' : '') + '</td>' +
+    '<td class="num" data-label="Total earnings">' + money((t) => t.earnings) + '</td>' +
+    '<td class="num strong" data-label="Manager share">' + money((t) => t.amount) + (m.changed ? '<span class="sub"><span class="tag warn" data-tip="The amount changed after it was paid">Changed</span></span>' : '') + '</td>' +
+    '<td data-label="Status">' + (m.key === L.NO_MONTH ? '<span class="faint">No month</span>' : statusPill(m)) + '</td>' +
+    '<td data-label="Paid on">' + (m.paid && m.paidOn ? L.esc(L.formatDate(L.parseISODate(m.paidOn))) + '<span class="sub">' + L.esc(L.formatJalali(L.parseISODate(m.paidOn))) + '</span>' : '<span class="faint">—</span>') + '</td>' +
+    '<td class="act-col">' + (m.key === L.NO_MONTH ? '' : '<button type="button" class="icon-btn" data-act="month-pdf" data-month="' + k + '" data-tip="Save the PDF of this month" aria-label="Save the PDF of ' + L.esc(m.name) + '"' + (m.rows.some((r) => r.amount != null) ? '' : ' disabled') + '>' + icon('file') + '</button>') +
+    '<button type="button" class="icon-btn" data-act="open-month" data-month="' + k + '" data-tip="Open this month" aria-label="Open ' + L.esc(m.name) + '">' + icon('right') + '</button></td></tr>';
+}
+
+function monthsPage(v) {
+  const real = v.months.filter((m) => m.key !== L.NO_MONTH);
+  const unpaid = real.filter((m) => !m.paid).length;
+  let sub = 'Each month has its own artists, statement and payment.';
+  if (real.length) sub = L.plural(real.length, 'month') + ', ' + (unpaid ? (unpaid === real.length ? (unpaid === 1 ? 'not paid' : 'none paid yet') : unpaid + ' not paid') : 'all paid');
+  const head = '<header class="page-head"><div><h1 class="page-title">Months</h1><div class="page-sub">' + L.esc(sub) + '</div></div>';
+  if (!v.month) {
+    return head + '</header><div class="page-body"><section class="panel"><div class="empty"><div class="empty-title">No months yet</div>' +
+      '<p>Add the invoices. Each one goes to the month on the invoice, and every month is kept apart.</p>' +
+      '<button type="button" class="btn btn-primary" data-act="add-invoices">' + icon('import', 17) + 'Add invoices</button></div></section></div>';
+  }
+  const filter = st.monthsFilter;
+  const shown = v.months.filter((m) => filter === 'all' || (filter === 'paid' ? m.paid : !m.paid));
+  const curs = monthsTotals(v.months);
+  const cur = curs.some((c) => c.cur === st.monthsCur) ? st.monthsCur : (curs[0] ? curs[0].cur : 'EUR');
+  const seg = '<div class="seg" role="group" aria-label="Show">' + [['all', 'All'], ['unpaid', 'Not paid'], ['paid', 'Paid']].map(([key, label]) =>
+    '<button type="button" class="' + (filter === key ? 'on' : '') + '" aria-pressed="' + (filter === key) + '" data-act="months-filter" data-filter="' + key + '">' + label + '</button>').join('') + '</div>';
+  const toolbar = '<div class="toolbar">' + seg + '<div class="spacer"></div><span class="faint small">' + L.plural(shown.length, 'month') + '</span></div>';
+  const foot = curs.map((c) => {
+    const list = v.months.filter((m) => m.key !== L.NO_MONTH && m.totals.some((t) => t.cur === c.cur));
+    const earnings = list.reduce((n, m) => n + m.totals.find((t) => t.cur === c.cur).earnings, 0);
+    const artists = list.reduce((n, m) => n + m.totals.find((t) => t.cur === c.cur).count, 0);
+    return '<tr><td class="cell-main">Total' + (curs.length > 1 ? ' ' + L.esc(c.cur) : '') + '</td><td class="num" data-label="Artists">' + artists + '</td>' +
+      '<td class="num" data-label="Total earnings">' + L.formatMoney(earnings, c.cur) + '</td><td class="num" data-label="Manager share">' + L.formatMoney(c.amount, c.cur) + '</td>' +
+      '<td data-label="Status" class="muted">' + L.esc(L.formatMoney(c.open, c.cur) + ' not paid') + '</td><td></td><td class="act-col"></td></tr>';
+  }).join('');
+  const table = shown.length
+    ? '<div class="table-wrap"><table class="tbl months-tbl"><thead><tr><th>Month</th><th class="num">Artists</th><th class="num">Total earnings</th><th class="num">Manager share</th><th>Status</th><th>Paid on</th><th class="act-col"></th></tr></thead>' +
+      '<tbody>' + shown.map(monthRow).join('') + '</tbody>' + (filter === 'all' ? '<tfoot>' + foot + '</tfoot>' : '') + '</table></div>'
+    : '<div class="empty"><div class="empty-title">' + (filter === 'paid' ? 'No month is paid yet' : 'Every month is paid') + '</div><button type="button" class="btn" data-act="months-filter" data-filter="all">Show all months</button></div>';
+  const chart = '<section class="panel"><div class="panel-head"><h2 class="panel-title">Manager share per month</h2><span class="faint small">' + L.esc(cur) + '</span></div><div class="panel-body">' + monthsChart(v.months, cur) + '</div></section>';
+  return head + '<div class="page-actions">' +
+    '<button type="button" class="btn btn-primary" data-act="save-summary">' + icon('file', 17) + 'Save summary PDF</button></div></header>' +
+    '<div class="page-body"><div class="grid-2">' + monthsHero(v) + chart + '</div>' +
+    '<section class="panel panel-flush">' + toolbar + table + '</section></div>';
 }
 
 function fitSheet() {
@@ -759,7 +1114,7 @@ function rowForm(d, withShare, fromInvoice) {
     field('m-total', 'Total earnings', '<input class="input" id="m-total" name="total" inputmode="decimal" autocomplete="off" placeholder="0.00" value="' + L.esc(d.total) + '">', fromInvoice ? '<span class="hint">Read from the invoice.</span>' : '') +
     field('m-cur', 'Currency', '<select class="select" id="m-cur" name="cur">' + currencyOptions(d.cur) + '</select>') +
     '</div><div class="cols-2">' +
-    field('m-period', 'Period', '<input class="input" id="m-period" name="period" type="month" value="' + L.esc(d.period) + '">') +
+    field('m-period', 'Month', '<input class="input" id="m-period" name="period" type="month" value="' + L.esc(d.period) + '">') +
     field('m-invoice', 'Invoice number', '<input class="input" id="m-invoice" name="invoiceNo" autocomplete="off" placeholder="Optional" value="' + L.esc(d.invoiceNo) + '">') +
     '</div>' +
     (withShare ? field('m-pct', 'Share %', '<input class="input" id="m-pct" name="pct" inputmode="decimal" autocomplete="off" placeholder="You can type it later" value="">') : '');
@@ -769,14 +1124,14 @@ function rowForm(d, withShare, fromInvoice) {
 function readRowForm(ctx, withShare) {
   const name = ctx.value('name').trim();
   const total = L.parseAmount(ctx.value('total'));
-  const periodText = ctx.value('period');
-  const period = periodText ? L.parsePeriod(periodText) : null;
+  const period = L.parsePeriod(ctx.value('period'));
   let pct = '';
   let problem = '';
   let where = '';
   if (!name) { problem = 'Type the artist’s name.'; where = 'name'; }
   else if (total == null) { problem = 'Type the total earnings as an amount, like 1,240.00.'; where = 'total'; }
-  else if (periodText && !period) { problem = 'Pick a month for the period.'; where = 'period'; }
+  else if (!period) { problem = 'Pick the month of the invoice.'; where = 'period'; }
+  else if (period !== ctx.keepMonth && lockedMonth(period)) { problem = L.monthName(period) + ' is paid. Pick another month, or use Make changes on that month first.'; where = 'period'; }
   else if (withShare) {
     const milli = L.parsePercent(ctx.value('pct'));
     if (milli === null) { problem = 'The share is a number from 0 to 100. You can also leave it empty.'; where = 'pct'; }
@@ -794,7 +1149,7 @@ function openEdit(id) {
   const bits = [];
   if (row.invoiceNo) bits.push('Invoice ' + row.invoiceNo);
   if (row.period) bits.push(L.periodLabel(row.period));
-  openModal({
+  const ctxRef = openModal({
     title: row.name, text: bits.join(', ') || 'Added by hand',
     body: rowForm({ name: row.name, total: L.plainAmount(row.total), cur: row.cur, period: row.period || '', invoiceNo: row.invoiceNo }, false, !!row.file),
     actions: [
@@ -809,20 +1164,23 @@ function openEdit(id) {
           const current = st.db.rows[id];
           if (current) await commit([putRow(Object.assign({}, current, v, { pct: current.pct }))]);
           ctx.close();
+          const moved = v.period !== row.period;
+          if (moved) showMonth(v.period);
           render();
-          toast('Saved ' + v.name);
+          toast(moved ? 'Moved ' + v.name + ' to ' + L.monthLabel(v.period) : 'Saved ' + v.name);
         } catch (e) { ctx.busy(false); }
       } },
     ],
   });
+  ctxRef.keepMonth = row.period || '';
 }
 
 function openAdd() {
   const rows = rawRows();
-  const periods = rows.map((r) => r.period).filter(Boolean).sort();
+  const month = targetMonth();
   openModal({
-    title: 'Add artist', text: 'For an artist without an invoice PDF.',
-    body: rowForm({ name: '', total: '', cur: rows.length ? rows[rows.length - 1].cur : 'EUR', period: periods.length ? periods[periods.length - 1] : L.currentPeriod(), invoiceNo: '' }, true, false),
+    title: 'Add artist', text: 'For an artist without an invoice PDF, in ' + L.monthLabel(month) + ' unless you pick another month.',
+    body: rowForm({ name: '', total: '', cur: rows.length ? rows[rows.length - 1].cur : 'EUR', period: month, invoiceNo: '' }, true, false),
     actions: [
       { label: 'Cancel', kind: 'ghost' },
       { label: 'Add artist', kind: 'primary', run: async (ctx) => {
@@ -834,6 +1192,7 @@ function openAdd() {
           await commit([putRow(row)]);
           ctx.close();
           st.page = 'shares';
+          showMonth(row.period);
           st.q = '';
           if (st.cur !== 'all' && st.cur !== row.cur) st.cur = 'all';
           if (!row.pct) st.focusAfter = 'pct-' + row.id;
@@ -872,6 +1231,124 @@ function openBulkShare() {
       } },
     ],
   });
+}
+
+/* ---------------------------------------------------------------- paying a month */
+
+function findMonth(key) {
+  return view().months.find((m) => m.key === key) || null;
+}
+
+/* Mark as paid: the date (today unless changed) and the amounts as they are now. */
+function openPaidDialog(key) {
+  const m = findMonth(key);
+  if (!m || m.key === L.NO_MONTH) return;
+  const who = managerName() || 'The manager';
+  const today = L.todayISO();
+  const before = monthRecords()[key] ? Object.assign({}, monthRecords()[key]) : null;
+  const again = m.paid;
+  openModal({
+    title: 'Mark ' + m.name + ' as paid',
+    text: who + '’s share for ' + m.label + ' is ' + amountsText(m.totals) + '.',
+    body: (m.missing ? '<div class="notice">' + icon('alert') + '<div><b>' + L.plural(m.missing, 'artist') + ' without a share.</b><div>Their earnings are not counted in this amount.</div></div></div>' : '') +
+      field('m-paid-on', 'Paid on', '<input class="input" id="m-paid-on" name="paidOn" type="date" value="' + (again && m.paidOn ? L.esc(m.paidOn) : today) + '" max="' + today + '">', '<span class="hint" data-jalali></span>') +
+      '<p class="hint">The month is then closed, so its shares and invoices stay as they were paid. You can still open it for changes.</p>',
+    actions: [{ label: 'Cancel', kind: 'ghost' }, {
+      label: 'Mark as paid', kind: 'primary', icon: 'check',
+      run: async (ctx) => {
+        const on = ctx.value('paidOn');
+        if (!L.parseISODate(on)) { ctx.error('Pick the day it was paid.'); return; }
+        if (on > today) { ctx.error('The day it was paid can’t be in the future.'); return; }
+        ctx.busy(true);
+        try {
+          await flushRows();
+          const now = findMonth(key) || m;
+          const amounts = {};
+          now.totals.forEach((t) => { amounts[t.cur] = t.amount; });
+          await commit([putMonth(key, { paid: true, paidOn: on, amounts, artists: now.count })]);
+          ctx.close();
+          st.unlocked.delete(key);
+          st.selected.clear();
+          render();
+          toast('Marked ' + m.name + ' as paid', { actions: [{ label: 'Undo', run: () => commit([putMonth(key, before || { paid: false })]).then(render).catch(() => {}) }] });
+        } catch (e) { ctx.busy(false); }
+      },
+    }],
+    onMount: (ctx) => {
+      const input = $('#m-paid-on', ctx.root);
+      const hint = $('[data-jalali]', ctx.root);
+      const show = () => { const d = L.parseISODate(input.value); hint.textContent = d ? L.formatJalali(d) : ''; };
+      input.addEventListener('input', show);
+      input.addEventListener('change', show);
+      show();
+    },
+  });
+}
+
+function markNotPaid(key) {
+  const m = findMonth(key);
+  if (!m) return;
+  const before = Object.assign({}, monthRecords()[key] || {});
+  confirmDialog({
+    title: 'Mark ' + m.name + ' as not paid?',
+    text: 'The payment' + (m.paidOn ? ' of ' + L.formatDay(m.paidOn) : '') + ' is taken off this month, and the month opens for changes again.',
+    confirm: 'Mark as not paid', danger: true,
+  }).then(async (yes) => {
+    if (!yes) return;
+    try {
+      await commit([putMonth(key, { paid: false })]);
+      render();
+      toast('Marked ' + m.name + ' as not paid', { actions: [{ label: 'Undo', run: () => commit([putMonth(key, before)]).then(render).catch(() => {}) }] });
+    } catch (e) { /* the error is already on screen */ }
+  });
+}
+
+function togglePaid(key) {
+  const m = findMonth(key);
+  if (!m || m.key === L.NO_MONTH) return;
+  if (m.paid) markNotPaid(key); else openPaidDialog(key);
+}
+
+/* A paid month opens for changes until Done, or until Cuts is locked. */
+function unlockMonth() {
+  const m = view().month;
+  if (!m || !m.paid) return;
+  confirmDialog({
+    title: 'Make changes to ' + m.name + '?',
+    text: 'This month was paid' + (m.paidOn ? ' on ' + L.formatDay(m.paidOn) : '') + ': ' + amountsText(m.totals) + '. After a change, the amount may no longer match what was paid.',
+    confirm: 'Make changes',
+  }).then((yes) => {
+    if (!yes) return;
+    st.unlocked.add(m.key);
+    render();
+  });
+}
+
+function relockMonth() {
+  const m = view().month;
+  if (!m) return;
+  flushRows().catch(() => {}).then(() => {
+    st.unlocked.delete(m.key);
+    st.selected.clear();
+    render();
+  });
+}
+
+/* "Use July’s shares": the shares of the same artists in the newest earlier month. */
+async function fillShares() {
+  const v = view();
+  const fills = sharesToFill(v);
+  if (!fills.length) return;
+  try {
+    await flushRows();
+    const before = fills.map((f) => st.db.rows[f.id]).filter(Boolean).map((r) => Object.assign({}, r));
+    await commit(before.map((r) => putRow(Object.assign({}, r, { pct: fills.find((f) => f.id === r.id).pct }))));
+    const from = [...new Set(fills.map((f) => f.from))];
+    render();
+    toast('Filled in ' + L.plural(before.length, 'share') + ' from ' + (from.length === 1 ? L.monthName(from[0]) : 'earlier months'), {
+      actions: [{ label: 'Undo', run: () => commit(before.filter((r) => st.db.rows[r.id]).map(putRow)).then(render).catch(() => {}) }],
+    });
+  } catch (e) { /* the error is already on screen */ }
 }
 
 function copyText(text) {
@@ -1009,10 +1486,12 @@ async function importFiles(fileList) {
   const busy = toast('Reading ' + L.plural(files.length, 'invoice') + '…', { spin: true });
   const added = [];
   const skipped = [];
+  const closed = [];      // for a month that is paid
   const failed = [];      // opened, but no total earnings in it
   const unreadable = [];  // not a PDF that can be opened
   const known = rawRows();
   const fallbackCur = known.length ? known[known.length - 1].cur : 'EUR';
+  const fallbackMonth = targetMonth();
   for (const file of files) {
     try {
       const f = await readInvoice(file);
@@ -1022,13 +1501,14 @@ async function importFiles(fileList) {
         name: f.name || file.name.replace(/\.pdf$/i, '') || 'Unnamed',
         total: f.total,
         cur: f.cur || fallbackCur,
-        period: f.period,
+        period: L.parsePeriod(f.period) || fallbackMonth,
         invoiceNo: f.invoiceNo || '',
         customerId: f.customerId || '',
         file: file.name,
         pct: '',
       };
       if (isDuplicate(row, known.concat(added))) { skipped.push(row.name); continue; }
+      if (lockedMonth(row.period)) { closed.push(row); continue; }
       added.push(row);
     } catch (e) {
       unreadable.push(file.name);
@@ -1042,18 +1522,32 @@ async function importFiles(fileList) {
       await flushRows();
       await commit(added.map(putRow));
     } catch (e) { return; }
+    // each invoice went to its own month; the newest of those months is shown
+    const byMonth = new Map();
+    added.forEach((r) => { byMonth.set(r.period, (byMonth.get(r.period) || 0) + 1); });
+    const monthsAdded = [...byMonth.keys()].sort().reverse();
     st.page = 'shares';
+    showMonth(monthsAdded[0]);
     st.q = '';
     st.cur = 'all';
-    const sorted = L.computeRows(added).sort(compareRows);
-    st.focusAfter = PHONE ? null : 'pct-' + sorted[0].id;
+    const sorted = L.computeRows(added.filter((r) => r.period === monthsAdded[0])).sort(compareRows);
+    st.focusAfter = PHONE || !sorted.length ? null : 'pct-' + sorted[0].id;
     render();
     const ids = added.map((r) => r.id);
-    toast('Added ' + L.plural(added.length, 'invoice') + (skipped.length ? ', skipped ' + skipped.length + ' already in the list' : ''), {
+    const where = monthsAdded.length === 1
+      ? ' to ' + L.monthLabel(monthsAdded[0])
+      : ': ' + monthsAdded.slice().reverse().map((k) => byMonth.get(k) + ' to ' + L.monthLabel(k)).join(', ');
+    toast('Added ' + L.plural(added.length, 'invoice') + where + (skipped.length ? '. Skipped ' + skipped.length + ' already in the list' : ''), {
       actions: [{ label: 'Undo', run: () => removeRows(ids, true) }],
     });
   } else if (skipped.length) {
     toast(skipped.length === 1 ? 'The invoice of ' + skipped[0] + ' is already in the list' : 'Those ' + skipped.length + ' invoices are already in the list');
+  }
+  if (closed.length) {
+    const months = [...new Set(closed.map((r) => r.period))].sort();
+    toast('Skipped ' + L.plural(closed.length, 'invoice') + ' for ' + months.map((k) => L.monthName(k)).join(' and ') + ': ' + (months.length === 1 ? 'that month is' : 'those months are') + ' paid. Open ' + (months.length === 1 ? 'it' : 'them') + ' with Make changes, then add the ' + (closed.length === 1 ? 'invoice' : 'invoices') + ' again.', {
+      error: true, actions: [{ label: 'Show ' + L.monthName(months[0]), run: () => { st.page = 'shares'; showMonth(months[0]); render(); } }],
+    });
   }
   if (failed.length) {
     toast('Couldn’t find the total earnings in ' + shortList(failed) + '. Add ' + (failed.length === 1 ? 'that artist' : 'those artists') + ' by hand.', {
@@ -1083,23 +1577,37 @@ function readySheet(file) {
   });
 }
 
-async function savePdf() {
+/* What a PDF shows: one month's statement, or the summary of all months. */
+function sheetFor(kind, key) {
+  const v = view();
+  if (kind === 'summary') {
+    const model = summaryModel(v.months);
+    if (!model.months.length) return null;
+    return { html: L.summaryHTML(model), name: L.summaryFileName(model), title: 'Manager summary' };
+  }
+  const m = key ? v.months.find((x) => x.key === key) : v.month;
+  if (!m || m.key === L.NO_MONTH || !m.rows.some((r) => r.amount != null)) return null;
+  const model = statementModel(m);
+  return { html: L.statementHTML(model), name: L.statementFileName(model), title: 'Manager statement' };
+}
+
+async function savePdf(kind, key) {
   if (makingPdf || !st.db) return;
   await flushRows().catch(() => {});
-  const model = statementModel();
-  if (!model.rows.some((r) => r.amount != null)) return;
-  const name = L.statementFileName(model);
+  const sheet = sheetFor(kind || 'month', key);
+  if (!sheet) return;
+  const name = sheet.name;
   makingPdf = true;
   const busy = toast('Making the PDF…', { spin: true });
   try {
     if (PHONE) {
       const holder = document.createElement('div');
-      holder.innerHTML = L.statementHTML(model);
+      holder.innerHTML = sheet.html;
       const blob = await PDF.statementPdf([holder.firstElementChild], name);
       busy.close();
       readySheet(PDF.makeFile(blob, name + '.pdf'));
     } else {
-      const result = await nativeCall('POST', '/native/pdf', { html: L.statementHTML(model), name, title: 'Manager statement' });
+      const result = await nativeCall('POST', '/native/pdf', { html: sheet.html, name, title: sheet.title });
       busy.close();
       toast('Saved ' + result.name, {
         actions: [
@@ -1121,8 +1629,15 @@ function openSaved(path, reveal) {
   nativeCall('POST', '/native/open', { path, reveal }).catch(() => toast('Couldn’t open the file. It may have been moved or deleted.', { error: true }));
 }
 
+/* Printing puts on paper what the Statement page shows. */
 function fillPrintRoot() {
-  $('#print-root').innerHTML = st.db ? L.statementHTML(statementModel()) : '';
+  let html = '';
+  if (st.db) {
+    const v = view();
+    if (st.sheet === 'summary') html = L.summaryHTML(summaryModel(v.months));
+    else if (v.month) html = L.statementHTML(statementModel(v.month));
+  }
+  $('#print-root').innerHTML = html;
 }
 
 function printStatement() {
@@ -1362,6 +1877,8 @@ async function lockNow() {
   st.db = null;
   st.lockView = 'password';
   st.selected.clear();
+  st.unlocked.clear();
+  closePop();
   closeModals();
   toastRoot.replaceChildren();
   render();
@@ -1380,12 +1897,13 @@ function render() {
     try { selection = [active.selectionStart, active.selectionEnd]; } catch (e) { selection = null; }
   }
   const y = window.scrollY;
+  closePop();
   let html;
   let inside = false;
   if (!st.server) html = '<div class="lock"></div>';
   else if (!st.server.initialized) html = setupScreen();
   else if (st.server.locked || !st.db) html = lockScreen();
-  else { html = shell(computed()); inside = true; }
+  else { html = shell(view()); inside = true; }
   rendering = true;
   app.innerHTML = html;
   rendering = false;
@@ -1438,7 +1956,7 @@ function afterRender() {
 async function go(page, focusKey) {
   await flushRows().catch(() => {});
   st.page = page;
-  st.growBar = page === 'shares';
+  st.growBar = page === 'shares' || page === 'months';
   if (focusKey) st.focusAfter = focusKey;
   render();
   window.scrollTo(0, 0);
@@ -1488,7 +2006,24 @@ app.addEventListener('click', (event) => {
     case 'copy-link': copyText(location.href); break;
     case 'add-invoices': $('#file-input').click(); break;
     case 'add-manual': openAdd(); break;
-    case 'save-pdf': savePdf(); break;
+    case 'save-pdf': savePdf(st.page === 'statement' && st.sheet === 'summary' ? 'summary' : 'month'); break;
+    case 'save-summary': savePdf('summary'); break;
+    case 'month-pdf': savePdf('month', target.dataset.month); break;
+    case 'month-menu': openMonthMenu(target); break;
+    case 'month-step':
+      if (target.dataset.month) { flushRows().catch(() => {}); showMonth(target.dataset.month); render(); }
+      break;
+    case 'open-month':
+      flushRows().catch(() => {}).then(() => { showMonth(target.dataset.month); go('shares'); });
+      break;
+    case 'month-paid': togglePaid(target.dataset.month); break;
+    case 'month-repaid': if (view().month) openPaidDialog(view().month.key); break;
+    case 'unlock-month': unlockMonth(); break;
+    case 'relock-month': relockMonth(); break;
+    case 'fill-shares': fillShares(); break;
+    case 'sheet': st.sheet = target.dataset.sheet === 'summary' ? 'summary' : 'month'; render(); break;
+    case 'months-filter': st.monthsFilter = target.dataset.filter; render(); break;
+    case 'months-cur': st.monthsCur = target.dataset.cur; render(); break;
     case 'print': flushRows().catch(() => {}).then(printStatement); break;
     case 'open-dir': nativeCall('POST', '/native/open', { dir: target.dataset.dir }).catch(() => toast('Couldn’t open the folder.', { error: true })); break;
     case 'sort': {
@@ -1506,7 +2041,7 @@ app.addEventListener('click', (event) => {
     case 'bulk-delete': removeRows(selectedIds()); break;
     case 'bulk-clear': st.selected.clear(); render(); break;
     case 'next-missing': {
-      const all = computed();
+      const all = view().rows;
       const first = visibleRows(all.filter((r) => r.amount == null))[0] || all.find((r) => r.amount == null);
       if (first) {
         if (!visibleRows(all).some((r) => r.id === first.id)) { st.q = ''; st.cur = 'all'; }
@@ -1542,7 +2077,7 @@ app.addEventListener('change', (event) => {
     if (target.checked) st.selected.add(target.dataset.id); else st.selected.delete(target.dataset.id);
     render();
   } else if (target.dataset.act === 'check-all') {
-    const rows = visibleRows(computed());
+    const rows = visibleRows(view().rows);
     if (target.checked) rows.forEach((r) => st.selected.add(r.id)); else rows.forEach((r) => st.selected.delete(r.id));
     render();
   } else if (target.dataset.setting && st.db) {
@@ -1622,6 +2157,7 @@ app.addEventListener('keydown', (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
+  if (popEl && event.key === 'Escape') { closePop(); return; }
   if (modalRoot.children.length) return;
   if (event.key === 'Escape' && st.db) {
     const typing = event.target && event.target.closest && event.target.closest('input, textarea, select');
@@ -1641,6 +2177,7 @@ document.addEventListener('focusin', (event) => {
 });
 document.addEventListener('focusout', hideTip);
 window.addEventListener('scroll', hideTip, true);
+window.addEventListener('scroll', () => { if (popEl && !PHONE) closePop(); });
 
 $('#file-input').addEventListener('change', (event) => {
   const files = [...event.target.files];
@@ -1678,7 +2215,7 @@ window.addEventListener('drop', (event) => {
   if (st.db && !modalRoot.children.length) importFiles(event.dataTransfer.files);
 });
 
-window.addEventListener('resize', fitSheet);
+window.addEventListener('resize', () => { closePop(); fitSheet(); });
 window.addEventListener('beforeprint', fillPrintRoot);
 window.addEventListener('pagehide', () => { flushRows().catch(() => {}); });
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushRows().catch(() => {}); });
@@ -1692,7 +2229,7 @@ function onEngineChange() {
     const s = engine.state();
     st.server = s;
     if (s.locked || !s.initialized) {
-      if (st.db) { st.db = null; closeModals(); render(); }
+      if (st.db) { st.db = null; st.unlocked.clear(); closeModals(); render(); }
       return;
     }
     if (st.db && s.rev !== st.rev) {

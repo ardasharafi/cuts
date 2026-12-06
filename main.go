@@ -25,7 +25,7 @@ import (
 
 const (
 	appName       = "Cuts"
-	appVersion    = "1.0.2"
+	appVersion    = "1.1.0"
 	preferredPort = 47615
 )
 
