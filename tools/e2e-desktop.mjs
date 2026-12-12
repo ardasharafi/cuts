@@ -368,6 +368,44 @@ for (const piece of ['Manager summary', 'Summary for', 'Jul – Aug 2026 (07/202
   ok(pdfText.includes(piece), 'summary PDF has "' + piece + '"');
 }
 execFileSync('pdftoppm', ['-r', '80', '-png', '-f', '1', '-l', '1', PDFS + '/Manager Morrow - Summary Jul to Aug 2026.pdf', SP + '/out/desk-summary']);
+
+// ---- deleting a month takes all its invoices with it, after the password
+await page.click('.nav [data-page="shares"]');
+await page.click('[data-act="month-menu"]');
+await page.click('.month-pop [data-month="2026-08"]');
+await page.click('[data-act="add-manual"]');
+await page.fill('#m-name', 'Stray');
+await page.fill('#m-total', '4.17');
+await page.fill('#m-period', '2025-08');
+await page.click('.modal .btn-primary');
+await page.waitForSelector('.modal', { state: 'detached' });
+eq(await text('.period-btn .g'), 'August 2025 (08/2025)');
+await page.click('.nav [data-page="months"]');
+await page.waitForSelector('.months-tbl tr[data-month="2025-08"]');
+await page.click('.months-tbl tr[data-month="2025-08"] [data-act="delete-month"]');
+await page.waitForSelector('.modal #m-password');
+eq(await text('.modal .modal-title'), 'Delete August 2025 (08/2025)?');
+await page.fill('#m-password', 'wrong');
+await page.click('.modal .btn-danger');
+await page.waitForSelector('.modal [data-error]:not([hidden])');
+ok(/password isn.t right/i.test(await text('.modal [data-error]')), 'wrong password: ' + await text('.modal [data-error]'));
+eq(await page.locator('.months-tbl tr[data-month="2025-08"]').count(), 1);
+await page.fill('#m-password', 'open sesame');
+await page.waitForTimeout(250);
+await shot('19-delete-month');
+await page.click('.modal .btn-danger');
+await waitToast(/Deleted August 2025 and its invoice/);
+eq(await page.locator('.months-tbl tr[data-month="2025-08"]').count(), 0);   // a month stays listed while it has any invoice
+eq(await page.locator('.months-tbl tbody tr').count(), 2);
+// Undo brings it back; then it is deleted for good
+await page.locator('#toasts .toast', { hasText: 'Deleted August 2025' }).getByRole('button', { name: 'Undo' }).click();
+await page.waitForSelector('.months-tbl tr[data-month="2025-08"]');
+ok((await text('.months-tbl tr[data-month="2025-08"]')).includes('€4.17'), 'its invoice is back');
+await page.click('.months-tbl tr[data-month="2025-08"] [data-act="delete-month"]');
+await page.fill('#m-password', 'open sesame');
+await page.click('.modal .btn-danger');
+await page.waitForSelector('.months-tbl tr[data-month="2025-08"]', { state: 'detached' });
+eq(await page.locator('.months-tbl tbody tr').count(), 2);
 await page.click('.side-foot [data-page="settings"]');
 
 // ---- lock, wrong password, unlock

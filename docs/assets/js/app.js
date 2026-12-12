@@ -851,7 +851,8 @@ function monthRow(m) {
     '<td class="num strong" data-label="Manager share">' + money((t) => t.amount) + (m.changed ? '<span class="sub"><span class="tag warn" data-tip="The amount changed after it was paid">Changed</span></span>' : '') + '</td>' +
     '<td data-label="Status">' + (m.key === L.NO_MONTH ? '<span class="faint">No month</span>' : statusPill(m)) + '</td>' +
     '<td data-label="Paid on">' + (m.paid && m.paidOn ? L.esc(L.formatDate(L.parseISODate(m.paidOn))) + '<span class="sub">' + L.esc(L.formatJalali(L.parseISODate(m.paidOn))) + '</span>' : '<span class="faint">—</span>') + '</td>' +
-    '<td class="act-col">' + (m.key === L.NO_MONTH ? '' : '<button type="button" class="icon-btn" data-act="month-pdf" data-month="' + k + '" data-tip="Save the PDF of this month" aria-label="Save the PDF of ' + L.esc(m.name) + '"' + (m.rows.some((r) => r.amount != null) ? '' : ' disabled') + '>' + icon('file') + '</button>') +
+    '<td class="act-col"><button type="button" class="icon-btn danger" data-act="delete-month" data-month="' + k + '" data-tip="Delete this month and its invoices" aria-label="Delete ' + L.esc(m.name) + ' and its invoices">' + icon('trash') + '</button>' +
+    (m.key === L.NO_MONTH ? '' : '<button type="button" class="icon-btn" data-act="month-pdf" data-month="' + k + '" data-tip="Save the PDF of this month" aria-label="Save the PDF of ' + L.esc(m.name) + '"' + (m.rows.some((r) => r.amount != null) ? '' : ' disabled') + '>' + icon('file') + '</button>') +
     '<button type="button" class="icon-btn" data-act="open-month" data-month="' + k + '" data-tip="Open this month" aria-label="Open ' + L.esc(m.name) + '">' + icon('right') + '</button></td></tr>';
 }
 
@@ -1083,8 +1084,9 @@ function withPassword(o, fn) {
     title: o.title, text: o.text,
     body: '<div class="field"><label for="m-password">' + (o.label || 'Password') + '</label><input class="input" id="m-password" name="password" type="password" autocomplete="current-password" placeholder="Password" autofocus></div>',
     actions: [{ label: 'Cancel', kind: 'ghost' }, {
-      label: o.confirm || 'Continue', kind: 'primary',
+      label: o.confirm || 'Continue', kind: o.danger ? 'danger' : 'primary', icon: o.icon,
       run: (ctx) => {
+        if (!ctx.value('password')) { ctx.error('Type your password.'); return; }
         ctx.busy(true);
         Promise.resolve(fn(ctx.value('password'))).then(() => ctx.close()).catch((e) => {
           ctx.busy(false);
@@ -1307,6 +1309,35 @@ function togglePaid(key) {
   const m = findMonth(key);
   if (!m || m.key === L.NO_MONTH) return;
   if (m.paid) markNotPaid(key); else openPaidDialog(key);
+}
+
+/* Deleting a month takes all its invoices, and its payment, out of the ledger, on every
+   device. The password is asked first; Undo puts everything back. */
+function deleteMonth(key) {
+  const m = findMonth(key);
+  if (!m) return;
+  const none = m.key === L.NO_MONTH;
+  const earnings = m.totals.map((t) => L.formatMoney(t.earnings, t.cur)).join(' and ');
+  withPassword({
+    title: none ? 'Delete the artists without a month?' : 'Delete ' + m.label + '?',
+    text: 'This deletes ' + (none ? 'them' : 'the month') + ' with ' + (m.count === 1 ? 'its invoice' : 'all ' + m.count + ' invoices') + ' (' + earnings + ' total earnings)' +
+      (m.paid ? ' and its payment' + (m.paidOn ? ' of ' + L.formatDay(m.paidOn) : '') : '') + ', on this ' + (PHONE ? 'iPhone' : 'computer') + ' and everywhere it syncs. Type your password to delete it.',
+    confirm: 'Delete month', danger: true, icon: 'trash',
+  }, async (password) => {
+    await flushRows();
+    await call('POST', '/api/verify', { password });
+    const now = findMonth(key);
+    const rowsBefore = (now ? now.rows : []).map((r) => st.db.rows[r.id]).filter(Boolean).map((r) => Object.assign({}, r));
+    const recordBefore = monthRecords()[key] ? Object.assign({}, monthRecords()[key]) : null;
+    const ops = rowsBefore.map((r) => delRow(r.id)).concat(recordBefore ? [{ op: 'del', c: 'months', id: key }] : []);
+    if (ops.length) await commit(ops);
+    st.unlocked.delete(key);
+    st.selected.clear();
+    render();
+    toast('Deleted ' + (none ? 'the artists without a month' : m.name) + ' and ' + (rowsBefore.length === 1 ? 'its invoice' : 'its ' + rowsBefore.length + ' invoices'), {
+      actions: [{ label: 'Undo', run: () => commit(rowsBefore.map(putRow).concat(recordBefore ? [putMonth(key, recordBefore)] : [])).then(() => { showMonth(key); render(); }).catch(() => {}) }],
+    });
+  });
 }
 
 /* A paid month opens for changes until Done, or until Cuts is locked. */
@@ -2017,6 +2048,7 @@ app.addEventListener('click', (event) => {
       flushRows().catch(() => {}).then(() => { showMonth(target.dataset.month); go('shares'); });
       break;
     case 'month-paid': togglePaid(target.dataset.month); break;
+    case 'delete-month': deleteMonth(target.dataset.month); break;
     case 'month-repaid': if (view().month) openPaidDialog(view().month.key); break;
     case 'unlock-month': unlockMonth(); break;
     case 'relock-month': relockMonth(); break;

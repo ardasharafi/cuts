@@ -142,6 +142,9 @@ await P.e.call('POST', '/api/sync/now');
 await A.e.call('POST', '/api/sync/now');
 eq((await A.e.call('GET', '/api/data')).colls.months.map((m) => [m.id, m.b]), [['2026-07', { paid: true, paidOn: '2026-12-06', amounts: { EUR: 48806 } }]]);
 await rejects(A.e.call('POST', '/api/mutate', { ops: [{ op: 'put', c: 'payments', id: 'x', b: {} }] }), /unknown collection/);
+// the password once more before deleting a month
+await rejects(A.e.call('POST', '/api/verify', { password: 'guess' }), /password isn.t right/);
+eq(await A.e.call('POST', '/api/verify', { password: 'correct horse' }), { ok: true });
 // a version that does not know a kind of record still keeps it when it merges
 const olderCopy = { schema: 1, colls: { rows: {}, settings: {} } };
 const newerCopy = { schema: 1, colls: { rows: {}, settings: {}, later: { x: { id: 'x', u: 6, b: { kept: true } } } } };

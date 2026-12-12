@@ -725,6 +725,12 @@ export function createEngine(opt = {}) {
       return checkPassword(b.current || '').then(() => { succeeded(); return setPassword(S.env, S.dek, b.next, now()); })
         .then(() => { touch(); return saveVault(); }).then(() => { if (S.local.sync) kick(500); return { ok: true }; });
     },
+    /* The password once more, before something that takes data away (deleting a month).
+       Wrong tries count like any other. */
+    'POST /api/verify': (b) => {
+      needOpen();
+      return checkPassword(b.password || '').then(() => { succeeded(); return { ok: true }; });
+    },
     'POST /api/recovery': (b) => {
       needOpen();
       return checkPassword(b.password || '').then(() => { succeeded(); return newRecovery(S.env, S.dek, now()); }).then((code) => {
