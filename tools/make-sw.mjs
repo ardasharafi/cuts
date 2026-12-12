@@ -21,7 +21,9 @@ var CACHE = 'cuts-${APP_VERSION}';
 var FILES = ${JSON.stringify(list)};
 self.addEventListener('install', function (e) {
   e.waitUntil(caches.open(CACHE).then(function (c) {
-    return c.addAll(FILES.map(function (f) { return new Request(f, { cache: 'reload' }); }));
+    // each file is asked for with the version in its address, so a copy that GitHub's servers
+    // still keep from the version before can't end up in this version's set
+    return c.addAll(FILES.map(function (f) { return new Request(f + (f.indexOf('?') < 0 ? '?' : '&') + 'v=' + CACHE, { cache: 'reload' }); }));
   }).then(function () { return self.skipWaiting(); }));
 });
 self.addEventListener('activate', function (e) {
